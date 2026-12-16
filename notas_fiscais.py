@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hmac
 import gspread
 from google.oauth2.service_account import Credentials
@@ -13,16 +13,18 @@ COLUNAS = [
     "ID",
     "Número NF",
     "Data Emissão",
+    "Data Vencimento",
     "Cliente",
     "CNPJ",
     "Serviço",
     "Pedido de Compra",
     "Valor Líquido (R$)",
+    "Lançado Por",
 ]
 
 
 # ==========================================
-# SISTEMA DE AUTENTICAÇÃO (LOGIN COM SENHA)
+# SISTEMA DE AUTENTICAÇÃO (MÚLTIPLOS USUÁRIOS)
 # ==========================================
 def verificar_login():
     if st.session_state.get("autenticado", False):
@@ -30,29 +32,43 @@ def verificar_login():
 
     st.title("Acesso Restrito - Controle de Notas Fiscais")
 
-    senha_configurada = st.secrets.get("app_password", "")
-    if not senha_configurada:
+    usuarios = st.secrets.get("usuarios", {})
+    senha_unica = st.secrets.get("app_password", "")
+
+    if not usuarios and not senha_unica:
         st.error(
-            'Senha não configurada nos Secrets. Adicione app_password = "sua_senha" no topo dos Secrets do Streamlit.'
+            "Nenhum usuário configurado nos Secrets. Adicione a seção [usuarios] nos Secrets do Streamlit."
         )
         st.stop()
 
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         with st.form("form_login"):
+            if usuarios:
+                lista_usuarios = list(usuarios.keys())
+                usuario_selecionado = st.selectbox("Usuário:", lista_usuarios)
+            else:
+                usuario_selecionado = "Administrador"
+
             senha_digitada = st.text_input(
-                "Digite a senha de acesso:", type="password"
+                "Senha:", type="password"
             )
             btn_entrar = st.form_submit_button("Entrar", type="primary")
 
             if btn_entrar:
-                if hmac.compare_digest(
-                    str(senha_digitada), str(senha_configurada)
+                senha_correta = (
+                    usuarios.get(usuario_selecionado, "")
+                    if usuarios
+                    else senha_unica
+                )
+                if senha_correta and hmac.compare_digest(
+                    str(senha_digitada), str(senha_correta)
                 ):
                     st.session_state["autenticado"] = True
+                    st.session_state["usuario_logado"] = usuario_selecionado
                     st.rerun()
                 else:
-                    st.error("Senha incorreta. Tente novamente.")
+                    st.error("Usuário ou senha incorretos.")
 
     return False
 
@@ -94,10 +110,18 @@ def carregar_dados():
     linhas = valores[1:]
     df = pd.DataFrame(linhas, columns=cabecalho).astype(str)
 
+    # Garante compatibilidade automática com planilhas que ainda não tinham as colunas novas
+    atualizou_estrutura = False
     for col in COLUNAS:
         if col not in df.columns:
             df[col] = ""
-    return df[COLUNAS]
+            atualizou_estrutura = True
+
+    df = df[COLUNAS]
+    if atualizou_estrutura:
+        salvar_planilha_completa(df)
+
+    return df
 
 
 def salvar_planilha_completa(df):
@@ -110,20 +134,23 @@ def salvar_planilha_completa(df):
 
 
 # ==========================================
-# CABEÇALHO E BOTÃO DE SAIR
+# CABEÇALHO E USUÁRIO LOGADO
 # ==========================================
-col_titulo, col_sair = st.columns([6, 1])
+usuario_atual = st.session_state.get("usuario_logado", "Usuário")
+
+col_titulo, col_user = st.columns([5, 2])
 with col_titulo:
     st.title("Controle de Notas Fiscais Emitidas")
-with col_sair:
-    st.write("")
+with col_user:
+    st.markdown(f"**Logado como:** `{usuario_atual}`")
     if st.button("Sair"):
         st.session_state["autenticado"] = False
+        st.session_state["usuario_logado"] = ""
         st.rerun()
 
 aba_cadastro, aba_consulta, aba_edicao = st.tabs([
     "Cadastrar Nova Nota",
-    "Notas Emitidas e Filtros",
+    "Notas Emitidas e Gráficos",
     "Editar ou Excluir",
 ])
 
@@ -142,25 +169,34 @@ with aba_cadastro:
             cliente = st.text_input(
                 "Nome do Cliente *", placeholder="Ex: Empresa Exemplo Ltda"
             )
+            pedido = st.text_input(
+                "Número do Pedido de Compras", placeholder="Ex: PC-2026-001"
+            )
 
         with col2:
             data_emissao = st.date_input(
                 "Data de Emissão *", value=date.today(), format="DD/MM/YYYY"
             )
+            data_vencimento = st.date_input(
+                "Data de Vencimento *",
+                value=date.today() + timedelta(days=30),
+                format="DD/MM/YYYY",
+            )
             cnpj = st.text_input("CNPJ *", placeholder="00.000.000/0001-00")
 
         with col3:
-            pedido = st.text_input(
-                "Número do Pedido de Compras", placeholder="Ex: PC-2026-001"
-            )
             valor_liquido = st.number_input(
                 "Valor Líquido (R$) *", min_value=0.0, format="%.2f", step=100.0
             )
-
-        servico = st.text_input(
-            "Descrição do Serviço Prestado",
-            placeholder="Ex: Manutenção Elétrica",
-        )
+            servico = st.text_input(
+                "Descrição do Serviço Prestado",
+                placeholder="Ex: Manutenção Elétrica",
+            )
+            st.text_input(
+                "Responsável pelo Lançamento",
+                value=usuario_atual,
+                disabled=True,
+            )
 
         btn_salvar = st.form_submit_button(
             "Salvar Nota Fiscal", type="primary"
@@ -177,29 +213,33 @@ with aba_cadastro:
                 )
             else:
                 try:
+                    # Garante que o cabeçalho da planilha já tenha as colunas novas antes de adicionar
+                    carregar_dados()
                     aba = conectar_sheets()
                     novo_id = datetime.now().strftime("%Y%m%d%H%M%S%f")[:16]
                     nova_linha = [
                         novo_id,
                         numero_nf.strip(),
                         data_emissao.strftime("%d/%m/%Y"),
+                        data_vencimento.strftime("%d/%m/%Y"),
                         cliente.strip(),
                         cnpj.strip(),
                         servico.strip(),
                         pedido.strip(),
                         f"{valor_liquido:.2f}",
+                        usuario_atual,
                     ]
                     aba.append_row(
                         nova_linha, value_input_option="USER_ENTERED"
                     )
                     st.success(
-                        f"Nota Fiscal {numero_nf.strip()} salva no Google Sheets!"
+                        f"Nota Fiscal {numero_nf.strip()} salva por {usuario_atual}!"
                     )
                 except Exception as e:
                     st.error(f"Erro ao salvar na planilha: {e}")
 
 # ==========================================
-# ABA 2: CONSULTAR TABELA E FILTRAR POR PERÍODO
+# ABA 2: CONSULTAR TABELA, FILTROS E GRÁFICOS
 # ==========================================
 with aba_consulta:
     if st.button("Atualizar Dados da Planilha"):
@@ -210,26 +250,38 @@ with aba_consulta:
     if df_notas.empty:
         st.info("Nenhuma nota fiscal cadastrada até o momento.")
     else:
-        df_notas["_data_dt"] = pd.to_datetime(
+        df_notas["_emissao_dt"] = pd.to_datetime(
             df_notas["Data Emissão"], format="%d/%m/%Y", errors="coerce"
         ).dt.date
-
-        datas_validas = df_notas["_data_dt"].dropna()
-        data_min = datas_validas.min() if not datas_validas.empty else date.today()
-        data_max = datas_validas.max() if not datas_validas.empty else date.today()
+        df_notas["_vencimento_dt"] = pd.to_datetime(
+            df_notas["Data Vencimento"], format="%d/%m/%Y", errors="coerce"
+        ).dt.date
 
         st.subheader("Filtros de Pesquisa")
-        f_col1, f_col2, f_col3 = st.columns([2, 1, 1])
+        f_col1, f_col2, f_col3, f_col4 = st.columns([2, 1, 1, 1])
 
         with f_col1:
             busca = st.text_input(
-                "Buscar por Número NF, Cliente, CNPJ, Serviço ou Pedido:"
+                "Buscar por NF, Cliente, CNPJ, Serviço, Pedido ou Funcionário:"
             )
         with f_col2:
+            tipo_data = st.selectbox(
+                "Filtrar período por:",
+                ["Data de Emissão", "Data de Vencimento"],
+            )
+
+        coluna_dt_filtro = (
+            "_emissao_dt" if tipo_data == "Data de Emissão" else "_vencimento_dt"
+        )
+        datas_validas = df_notas[coluna_dt_filtro].dropna()
+        data_min = datas_validas.min() if not datas_validas.empty else date.today()
+        data_max = datas_validas.max() if not datas_validas.empty else date.today()
+
+        with f_col3:
             data_inicio = st.date_input(
                 "Data Inicial:", value=data_min, format="DD/MM/YYYY"
             )
-        with f_col3:
+        with f_col4:
             data_fim = st.date_input(
                 "Data Final:", value=data_max, format="DD/MM/YYYY"
             )
@@ -238,10 +290,10 @@ with aba_consulta:
 
         # Filtro por período
         df_exibir = df_exibir[
-            (df_exibir["_data_dt"].isna())
+            (df_exibir[coluna_dt_filtro].isna())
             | (
-                (df_exibir["_data_dt"] >= data_inicio)
-                & (df_exibir["_data_dt"] <= data_fim)
+                (df_exibir[coluna_dt_filtro] >= data_inicio)
+                & (df_exibir[coluna_dt_filtro] <= data_fim)
             )
         ]
 
@@ -259,19 +311,21 @@ with aba_consulta:
             hide_index=True,
         )
 
-        # Resumo financeiro do período filtrado
-        valores_num = (
+        # Métricas do período
+        df_exibir["_valor_num"] = (
             df_exibir["Valor Líquido (R$)"]
             .replace("", "0")
             .str.replace(",", ".")
             .astype(float)
         )
-        total = valores_num.sum()
+        total = df_exibir["_valor_num"].sum()
         qtd_notas = len(df_exibir)
+        ticket_medio = total / qtd_notas if qtd_notas > 0 else 0.0
 
-        m1, m2 = st.columns(2)
-        m1.metric("Quantidade de Notas no Período", f"{qtd_notas}")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Quantidade de Notas", f"{qtd_notas}")
         m2.metric("Total Líquido no Período", f"R$ {total:,.2f}")
+        m3.metric("Ticket Médio por Nota", f"R$ {ticket_medio:,.2f}")
 
         csv_download = (
             df_exibir[colunas_visiveis]
@@ -285,6 +339,44 @@ with aba_consulta:
             mime="text/csv",
         )
 
+        # ==========================================
+        # GRÁFICOS DE FATURAMENTO MENSAL E POR CLIENTE
+        # ==========================================
+        st.divider()
+        st.subheader("Análise de Faturamento")
+
+        g_col1, g_col2 = st.columns(2)
+
+        with g_col1:
+            st.markdown("**Faturamento Mensal (por Data de Emissão)**")
+            df_graf_mes = df_exibir.dropna(subset=["_emissao_dt"]).copy()
+            if not df_graf_mes.empty:
+                df_graf_mes["Mês/Ano"] = pd.to_datetime(
+                    df_graf_mes["_emissao_dt"]
+                ).dt.strftime("%Y-%m")
+                resumo_mensal = (
+                    df_graf_mes.groupby("Mês/Ano")["_valor_num"]
+                    .sum()
+                    .sort_index()
+                )
+                st.bar_chart(resumo_mensal)
+            else:
+                st.caption("Sem datas de emissão válidas para gerar o gráfico.")
+
+        with g_col2:
+            st.markdown("**Faturamento por Cliente (Top 10)**")
+            df_graf_cli = df_exibir[df_exibir["Cliente"].str.strip() != ""].copy()
+            if not df_graf_cli.empty:
+                resumo_cliente = (
+                    df_graf_cli.groupby("Cliente")["_valor_num"]
+                    .sum()
+                    .sort_values(ascending=False)
+                    .head(10)
+                )
+                st.bar_chart(resumo_cliente)
+            else:
+                st.caption("Sem dados de clientes para gerar o gráfico.")
+
 # ==========================================
 # ABA 3: EDITAR OU EXCLUIR REGISTROS
 # ==========================================
@@ -295,7 +387,7 @@ with aba_edicao:
         st.info("Nenhuma nota fiscal disponível para edição ou exclusão.")
     else:
         opcoes_edicao = {
-            f"NF {row['Número NF']} | {row['Data Emissão']} | {row['Cliente']} (R$ {row['Valor Líquido (R$)']})": row[
+            f"NF {row['Número NF']} | Emissão: {row['Data Emissão']} | Venc: {row['Data Vencimento'] or 'N/D'} | {row['Cliente']} (R$ {row['Valor Líquido (R$)']})": row[
                 "ID"
             ]
             for _, row in df_notas.iterrows()
@@ -319,24 +411,35 @@ with aba_edicao:
                 edit_cliente = st.text_input(
                     "Nome do Cliente", value=registro_atual["Cliente"]
                 )
-
-            with c2:
-                try:
-                    data_obj = datetime.strptime(
-                        registro_atual["Data Emissão"], "%d/%m/%Y"
-                    ).date()
-                except ValueError:
-                    data_obj = date.today()
-                edit_data = st.date_input(
-                    "Data de Emissão", value=data_obj, format="DD/MM/YYYY"
-                )
-                edit_cnpj = st.text_input("CNPJ", value=registro_atual["CNPJ"])
-
-            with c3:
                 edit_pedido = st.text_input(
                     "Número do Pedido de Compras",
                     value=registro_atual["Pedido de Compra"],
                 )
+
+            with c2:
+                try:
+                    data_em_obj = datetime.strptime(
+                        registro_atual["Data Emissão"], "%d/%m/%Y"
+                    ).date()
+                except ValueError:
+                    data_em_obj = date.today()
+                edit_data_emissao = st.date_input(
+                    "Data de Emissão", value=data_em_obj, format="DD/MM/YYYY"
+                )
+
+                try:
+                    data_vc_obj = datetime.strptime(
+                        registro_atual["Data Vencimento"], "%d/%m/%Y"
+                    ).date()
+                except ValueError:
+                    data_vc_obj = data_em_obj + timedelta(days=30)
+                edit_data_vencimento = st.date_input(
+                    "Data de Vencimento", value=data_vc_obj, format="DD/MM/YYYY"
+                )
+
+                edit_cnpj = st.text_input("CNPJ", value=registro_atual["CNPJ"])
+
+            with c3:
                 try:
                     val_atual = float(
                         str(registro_atual["Valor Líquido (R$)"]).replace(
@@ -352,16 +455,22 @@ with aba_edicao:
                     format="%.2f",
                     step=100.0,
                 )
+                edit_servico = st.text_input(
+                    "Serviço Prestado", value=registro_atual["Serviço"]
+                )
+                st.caption(
+                    f"Lançado originalmente por: **{registro_atual['Lançado Por'] or 'Não registrado'}**"
+                )
 
-            edit_servico = st.text_input(
-                "Serviço Prestado", value=registro_atual["Serviço"]
-            )
             btn_atualizar = st.form_submit_button("Salvar Alterações")
 
             if btn_atualizar:
                 df_notas.loc[indice, "Número NF"] = edit_nf.strip()
-                df_notas.loc[indice, "Data Emissão"] = edit_data.strftime(
-                    "%d/%m/%Y"
+                df_notas.loc[indice, "Data Emissão"] = (
+                    edit_data_emissao.strftime("%d/%m/%Y")
+                )
+                df_notas.loc[indice, "Data Vencimento"] = (
+                    edit_data_vencimento.strftime("%d/%m/%Y")
                 )
                 df_notas.loc[indice, "Cliente"] = edit_cliente.strip()
                 df_notas.loc[indice, "CNPJ"] = edit_cnpj.strip()
