@@ -30,15 +30,26 @@ def conectar_sheets():
         credenciais_dict, scopes=escopos
     )
     cliente = gspread.authorize(creds)
-    return cliente.open(NOME_PLANILHA).sheet1
+    aba = cliente.open(NOME_PLANILHA).sheet1
+
+    # Garante que o cabeçalho exista na linha 1 se a planilha estiver em branco
+    primeira_linha = aba.row_values(1)
+    if not primeira_linha:
+        aba.update(values=[COLUNAS], range_name="A1")
+
+    return aba
 
 
 def carregar_dados():
     aba = conectar_sheets()
-    dados = aba.get_all_records()
-    if not dados:
+    valores = aba.get_all_values()
+    if len(valores) <= 1:
         return pd.DataFrame(columns=COLUNAS)
-    df = pd.DataFrame(dados).astype(str)
+
+    cabecalho = valores[0]
+    linhas = valores[1:]
+    df = pd.DataFrame(linhas, columns=cabecalho).astype(str)
+
     for col in COLUNAS:
         if col not in df.columns:
             df[col] = ""
@@ -49,7 +60,9 @@ def salvar_planilha_completa(df):
     aba = conectar_sheets()
     aba.clear()
     dados_lista = [COLUNAS] + df[COLUNAS].values.tolist()
-    aba.update(dados_lista)
+    aba.update(
+        values=dados_lista, range_name="A1", value_input_option="USER_ENTERED"
+    )
 
 
 st.title("Controle de Notas Fiscais Emitidas")
@@ -122,7 +135,9 @@ with aba_cadastro:
                         pedido.strip(),
                         f"{valor_liquido:.2f}",
                     ]
-                    aba.append_row(nova_linha)
+                    aba.append_row(
+                        nova_linha, value_input_option="USER_ENTERED"
+                    )
                     st.success(
                         f"Nota Fiscal {numero_nf.strip()} salva no Google Sheets!"
                     )
