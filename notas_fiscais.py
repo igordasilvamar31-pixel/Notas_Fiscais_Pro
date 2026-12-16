@@ -1,11 +1,10 @@
 from datetime import date, datetime, timedelta
+import base64
 import hmac
-import io
 import gspread
 from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 import pandas as pd
+import requests
 import streamlit as st
 
 st.set_page_config(page_title="Controle de Notas Fiscais", layout="wide")
@@ -80,10 +79,10 @@ if not verificar_login():
 
 
 # ==========================================
-# CONEXÃO COM GOOGLE SHEETS E GOOGLE DRIVE
+# CONEXÃO COM GOOGLE SHEETS E UPLOAD VIA APPS SCRIPT
 # ==========================================
 @st.cache_resource
-def conectar_servicos():
+def conectar_sheets():
     escopos = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -99,52 +98,45 @@ def conectar_servicos():
     if not primeira_linha:
         aba.update(values=[COLUNAS], range_name="A1")
 
-    servico_drive = build("drive", "v3", credentials=creds)
-    return aba, servico_drive
+    return aba
 
 
 def enviar_pdf_drive(arquivo_uploaded, numero_nf):
     if arquivo_uploaded is None:
         return ""
 
-    id_pasta_drive = st.secrets.get("drive_folder_id", "").strip()
-    if not id_pasta_drive:
+    apps_script_url = st.secrets.get("apps_script_url", "").strip()
+    if not apps_script_url:
         raise ValueError(
-            "O 'drive_folder_id' não foi configurado nos Secrets do Streamlit."
+            "A URL 'apps_script_url' não foi configurada nos Secrets do Streamlit."
         )
-
-    _, servico_drive = conectar_servicos()
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     nf_limpa = str(numero_nf).replace("/", "-").replace(" ", "_")
     nome_arquivo = f"NF_{nf_limpa}_{timestamp}_{arquivo_uploaded.name}"
 
-    metadados = {
-        "name": nome_arquivo,
-        "parents": [id_pasta_drive],
+    pdf_base64 = base64.b64encode(arquivo_uploaded.getvalue()).decode("utf-8")
+
+    payload = {
+        "nome_arquivo": nome_arquivo,
+        "mime_type": "application/pdf",
+        "dados_base64": pdf_base64,
     }
-    media = MediaIoBaseUpload(
-        io.BytesIO(arquivo_uploaded.getvalue()),
-        mimetype="application/pdf",
-        resumable=True,
-    )
 
-    arquivo_criado = (
-        servico_drive.files()
-        .create(
-            body=metadados,
-            media_body=media,
-            fields="id, webViewLink",
-            supportsAllDrives=True,
+    resposta = requests.post(apps_script_url, json=payload, timeout=60)
+    resposta.raise_for_status()
+    resultado = resposta.json()
+
+    if resultado.get("status") != "ok":
+        raise RuntimeError(
+            f"Falha no Apps Script: {resultado.get('mensagem', 'Erro desconhecido')}"
         )
-        .execute()
-    )
 
-    return arquivo_criado.get("webViewLink", "")
+    return resultado.get("link", "")
 
 
 def carregar_dados():
-    aba, _ = conectar_servicos()
+    aba = conectar_sheets()
     valores = aba.get_all_values()
     if len(valores) <= 1:
         return pd.DataFrame(columns=COLUNAS)
@@ -167,7 +159,7 @@ def carregar_dados():
 
 
 def salvar_planilha_completa(df):
-    aba, _ = conectar_servicos()
+    aba = conectar_sheets()
     aba.clear()
     dados_lista = [COLUNAS] + df[COLUNAS].values.tolist()
     aba.update(
@@ -262,7 +254,7 @@ with aba_cadastro:
                 try:
                     with st.spinner("Salvando nota e enviando PDF..."):
                         carregar_dados()
-                        aba, _ = conectar_servicos()
+                        aba = conectar_sheets()
                         link_pdf = enviar_pdf_drive(
                             arquivo_pdf, numero_nf.strip()
                         )
