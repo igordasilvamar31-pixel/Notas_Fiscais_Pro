@@ -1,7 +1,10 @@
 from datetime import date, datetime, timedelta
 import hmac
+import io
 import gspread
 from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 import pandas as pd
 import streamlit as st
 
@@ -20,6 +23,7 @@ COLUNAS = [
     "Pedido de Compra",
     "Valor Líquido (R$)",
     "Lançado Por",
+    "Link PDF",
 ]
 
 
@@ -50,9 +54,7 @@ def verificar_login():
             else:
                 usuario_selecionado = "Administrador"
 
-            senha_digitada = st.text_input(
-                "Senha:", type="password"
-            )
+            senha_digitada = st.text_input("Senha:", type="password")
             btn_entrar = st.form_submit_button("Entrar", type="primary")
 
             if btn_entrar:
@@ -78,10 +80,10 @@ if not verificar_login():
 
 
 # ==========================================
-# CONEXÃO COM GOOGLE SHEETS
+# CONEXÃO COM GOOGLE SHEETS E GOOGLE DRIVE
 # ==========================================
 @st.cache_resource
-def conectar_sheets():
+def conectar_servicos():
     escopos = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -90,18 +92,59 @@ def conectar_sheets():
     creds = Credentials.from_service_account_info(
         credenciais_dict, scopes=escopos
     )
-    cliente = gspread.authorize(creds)
-    aba = cliente.open_by_key(ID_PLANILHA).sheet1
+    cliente_sheets = gspread.authorize(creds)
+    aba = cliente_sheets.open_by_key(ID_PLANILHA).sheet1
 
     primeira_linha = aba.row_values(1)
     if not primeira_linha:
         aba.update(values=[COLUNAS], range_name="A1")
 
-    return aba
+    servico_drive = build("drive", "v3", credentials=creds)
+    return aba, servico_drive
+
+
+def enviar_pdf_drive(arquivo_uploaded, numero_nf):
+    if arquivo_uploaded is None:
+        return ""
+
+    id_pasta_drive = st.secrets.get("drive_folder_id", "").strip()
+    if not id_pasta_drive:
+        raise ValueError(
+            "O 'drive_folder_id' não foi configurado nos Secrets do Streamlit."
+        )
+
+    _, servico_drive = conectar_servicos()
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nf_limpa = str(numero_nf).replace("/", "-").replace(" ", "_")
+    nome_arquivo = f"NF_{nf_limpa}_{timestamp}_{arquivo_uploaded.name}"
+
+    metadados = {
+        "name": nome_arquivo,
+        "parents": [id_pasta_drive],
+    }
+    media = MediaIoBaseUpload(
+        io.BytesIO(arquivo_uploaded.getvalue()),
+        mimetype="application/pdf",
+        resumable=True,
+    )
+
+    arquivo_criado = (
+        servico_drive.files()
+        .create(
+            body=metadados,
+            media_body=media,
+            fields="id, webViewLink",
+            supportsAllDrives=True,
+        )
+        .execute()
+    )
+
+    return arquivo_criado.get("webViewLink", "")
 
 
 def carregar_dados():
-    aba = conectar_sheets()
+    aba, _ = conectar_servicos()
     valores = aba.get_all_values()
     if len(valores) <= 1:
         return pd.DataFrame(columns=COLUNAS)
@@ -110,7 +153,6 @@ def carregar_dados():
     linhas = valores[1:]
     df = pd.DataFrame(linhas, columns=cabecalho).astype(str)
 
-    # Garante compatibilidade automática com planilhas que ainda não tinham as colunas novas
     atualizou_estrutura = False
     for col in COLUNAS:
         if col not in df.columns:
@@ -125,7 +167,7 @@ def carregar_dados():
 
 
 def salvar_planilha_completa(df):
-    aba = conectar_sheets()
+    aba, _ = conectar_servicos()
     aba.clear()
     dados_lista = [COLUNAS] + df[COLUNAS].values.tolist()
     aba.update(
@@ -198,6 +240,11 @@ with aba_cadastro:
                 disabled=True,
             )
 
+        arquivo_pdf = st.file_uploader(
+            "Anexar PDF da Nota Fiscal (salvo no Google Drive)",
+            type=["pdf"],
+        )
+
         btn_salvar = st.form_submit_button(
             "Salvar Nota Fiscal", type="primary"
         )
@@ -213,30 +260,36 @@ with aba_cadastro:
                 )
             else:
                 try:
-                    # Garante que o cabeçalho da planilha já tenha as colunas novas antes de adicionar
-                    carregar_dados()
-                    aba = conectar_sheets()
-                    novo_id = datetime.now().strftime("%Y%m%d%H%M%S%f")[:16]
-                    nova_linha = [
-                        novo_id,
-                        numero_nf.strip(),
-                        data_emissao.strftime("%d/%m/%Y"),
-                        data_vencimento.strftime("%d/%m/%Y"),
-                        cliente.strip(),
-                        cnpj.strip(),
-                        servico.strip(),
-                        pedido.strip(),
-                        f"{valor_liquido:.2f}",
-                        usuario_atual,
-                    ]
-                    aba.append_row(
-                        nova_linha, value_input_option="USER_ENTERED"
-                    )
+                    with st.spinner("Salvando nota e enviando PDF..."):
+                        carregar_dados()
+                        aba, _ = conectar_servicos()
+                        link_pdf = enviar_pdf_drive(
+                            arquivo_pdf, numero_nf.strip()
+                        )
+                        novo_id = datetime.now().strftime("%Y%m%d%H%M%S%f")[
+                            :16
+                        ]
+                        nova_linha = [
+                            novo_id,
+                            numero_nf.strip(),
+                            data_emissao.strftime("%d/%m/%Y"),
+                            data_vencimento.strftime("%d/%m/%Y"),
+                            cliente.strip(),
+                            cnpj.strip(),
+                            servico.strip(),
+                            pedido.strip(),
+                            f"{valor_liquido:.2f}",
+                            usuario_atual,
+                            link_pdf,
+                        ]
+                        aba.append_row(
+                            nova_linha, value_input_option="USER_ENTERED"
+                        )
                     st.success(
                         f"Nota Fiscal {numero_nf.strip()} salva por {usuario_atual}!"
                     )
                 except Exception as e:
-                    st.error(f"Erro ao salvar na planilha: {e}")
+                    st.error(f"Erro ao salvar: {e}")
 
 # ==========================================
 # ABA 2: CONSULTAR TABELA, FILTROS E GRÁFICOS
@@ -274,8 +327,12 @@ with aba_consulta:
             "_emissao_dt" if tipo_data == "Data de Emissão" else "_vencimento_dt"
         )
         datas_validas = df_notas[coluna_dt_filtro].dropna()
-        data_min = datas_validas.min() if not datas_validas.empty else date.today()
-        data_max = datas_validas.max() if not datas_validas.empty else date.today()
+        data_min = (
+            datas_validas.min() if not datas_validas.empty else date.today()
+        )
+        data_max = (
+            datas_validas.max() if not datas_validas.empty else date.today()
+        )
 
         with f_col3:
             data_inicio = st.date_input(
@@ -288,7 +345,6 @@ with aba_consulta:
 
         df_exibir = df_notas.copy()
 
-        # Filtro por período
         df_exibir = df_exibir[
             (df_exibir[coluna_dt_filtro].isna())
             | (
@@ -297,7 +353,6 @@ with aba_consulta:
             )
         ]
 
-        # Filtro por texto
         if busca:
             filtro_texto = df_exibir[COLUNAS].apply(
                 lambda row: busca.lower() in str(row).lower(), axis=1
@@ -309,9 +364,13 @@ with aba_consulta:
             df_exibir[colunas_visiveis],
             use_container_width=True,
             hide_index=True,
+            column_config={
+                "Link PDF": st.column_config.LinkColumn(
+                    "Anexo PDF", display_text="Abrir PDF"
+                )
+            },
         )
 
-        # Métricas do período
         df_exibir["_valor_num"] = (
             df_exibir["Valor Líquido (R$)"]
             .replace("", "0")
@@ -339,9 +398,6 @@ with aba_consulta:
             mime="text/csv",
         )
 
-        # ==========================================
-        # GRÁFICOS DE FATURAMENTO MENSAL E POR CLIENTE
-        # ==========================================
         st.divider()
         st.subheader("Análise de Faturamento")
 
@@ -365,7 +421,9 @@ with aba_consulta:
 
         with g_col2:
             st.markdown("**Faturamento por Cliente (Top 10)**")
-            df_graf_cli = df_exibir[df_exibir["Cliente"].str.strip() != ""].copy()
+            df_graf_cli = df_exibir[
+                df_exibir["Cliente"].str.strip() != ""
+            ].copy()
             if not df_graf_cli.empty:
                 resumo_cliente = (
                     df_graf_cli.groupby("Cliente")["_valor_num"]
@@ -459,30 +517,54 @@ with aba_edicao:
                     "Serviço Prestado", value=registro_atual["Serviço"]
                 )
                 st.caption(
-                    f"Lançado originalmente por: **{registro_atual['Lançado Por'] or 'Não registrado'}**"
+                    f"Lançado por: **{registro_atual['Lançado Por'] or 'Não registrado'}**"
                 )
+
+            if registro_atual["Link PDF"]:
+                st.markdown(
+                    f"**PDF atual:** [Abrir arquivo no Google Drive]({registro_atual['Link PDF']})"
+                )
+            else:
+                st.caption("**PDF atual:** Nenhum arquivo anexado")
+
+            novo_pdf = st.file_uploader(
+                "Substituir ou adicionar PDF (opcional):", type=["pdf"]
+            )
 
             btn_atualizar = st.form_submit_button("Salvar Alterações")
 
             if btn_atualizar:
-                df_notas.loc[indice, "Número NF"] = edit_nf.strip()
-                df_notas.loc[indice, "Data Emissão"] = (
-                    edit_data_emissao.strftime("%d/%m/%Y")
-                )
-                df_notas.loc[indice, "Data Vencimento"] = (
-                    edit_data_vencimento.strftime("%d/%m/%Y")
-                )
-                df_notas.loc[indice, "Cliente"] = edit_cliente.strip()
-                df_notas.loc[indice, "CNPJ"] = edit_cnpj.strip()
-                df_notas.loc[indice, "Serviço"] = edit_servico.strip()
-                df_notas.loc[indice, "Pedido de Compra"] = edit_pedido.strip()
-                df_notas.loc[indice, "Valor Líquido (R$)"] = (
-                    f"{edit_valor:.2f}"
-                )
+                try:
+                    link_pdf_final = registro_atual["Link PDF"]
+                    if novo_pdf is not None:
+                        with st.spinner("Enviando novo PDF para o Drive..."):
+                            link_pdf_final = enviar_pdf_drive(
+                                novo_pdf, edit_nf.strip()
+                            )
 
-                salvar_planilha_completa(df_notas)
-                st.success("Alterações salvas no Google Sheets!")
-                st.rerun()
+                    df_notas.loc[indice, "Número NF"] = edit_nf.strip()
+                    df_notas.loc[indice, "Data Emissão"] = (
+                        edit_data_emissao.strftime("%d/%m/%Y")
+                    )
+                    df_notas.loc[indice, "Data Vencimento"] = (
+                        edit_data_vencimento.strftime("%d/%m/%Y")
+                    )
+                    df_notas.loc[indice, "Cliente"] = edit_cliente.strip()
+                    df_notas.loc[indice, "CNPJ"] = edit_cnpj.strip()
+                    df_notas.loc[indice, "Serviço"] = edit_servico.strip()
+                    df_notas.loc[indice, "Pedido de Compra"] = (
+                        edit_pedido.strip()
+                    )
+                    df_notas.loc[indice, "Valor Líquido (R$)"] = (
+                        f"{edit_valor:.2f}"
+                    )
+                    df_notas.loc[indice, "Link PDF"] = link_pdf_final
+
+                    salvar_planilha_completa(df_notas)
+                    st.success("Alterações salvas no Google Sheets!")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Erro ao atualizar: {e}")
 
         st.divider()
         st.subheader("Zona de Exclusão")
