@@ -6,7 +6,8 @@ import streamlit as st
 
 st.set_page_config(page_title="Controle de Notas Fiscais", layout="wide")
 
-NOME_PLANILHA = "Controle_Notas_Fiscais"
+ID_PLANILHA = "1QNRVz8m7SnhUigFVGUsVz20LaodAUudpdxnEifCAJYU"
+
 COLUNAS = [
     "ID",
     "Número NF",
@@ -30,7 +31,7 @@ def conectar_sheets():
         credenciais_dict, scopes=escopos
     )
     cliente = gspread.authorize(creds)
-    aba = cliente.open(NOME_PLANILHA).sheet1
+    aba = cliente.open_by_key(ID_PLANILHA).sheet1
 
     # Garante que o cabeçalho exista na linha 1 se a planilha estiver em branco
     primeira_linha = aba.row_values(1)
