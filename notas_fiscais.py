@@ -33,7 +33,7 @@ def verificar_login():
     senha_configurada = st.secrets.get("app_password", "")
     if not senha_configurada:
         st.error(
-            "Senha não configurada nos Secrets. Adicione 'app_password = "sua_senha"' no topo dos Secrets do Streamlit."
+            'Senha não configurada nos Secrets. Adicione app_password = "sua_senha" no topo dos Secrets do Streamlit.'
         )
         st.stop()
 
