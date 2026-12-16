@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import hmac
 import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
@@ -20,6 +21,49 @@ COLUNAS = [
 ]
 
 
+# ==========================================
+# SISTEMA DE AUTENTICAÇÃO (LOGIN COM SENHA)
+# ==========================================
+def verificar_login():
+    if st.session_state.get("autenticado", False):
+        return True
+
+    st.title("Acesso Restrito - Controle de Notas Fiscais")
+
+    senha_configurada = st.secrets.get("app_password", "")
+    if not senha_configurada:
+        st.error(
+            "Senha não configurada nos Secrets. Adicione 'app_password = "sua_senha"' no topo dos Secrets do Streamlit."
+        )
+        st.stop()
+
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.form("form_login"):
+            senha_digitada = st.text_input(
+                "Digite a senha de acesso:", type="password"
+            )
+            btn_entrar = st.form_submit_button("Entrar", type="primary")
+
+            if btn_entrar:
+                if hmac.compare_digest(
+                    str(senha_digitada), str(senha_configurada)
+                ):
+                    st.session_state["autenticado"] = True
+                    st.rerun()
+                else:
+                    st.error("Senha incorreta. Tente novamente.")
+
+    return False
+
+
+if not verificar_login():
+    st.stop()
+
+
+# ==========================================
+# CONEXÃO COM GOOGLE SHEETS
+# ==========================================
 @st.cache_resource
 def conectar_sheets():
     escopos = [
@@ -33,7 +77,6 @@ def conectar_sheets():
     cliente = gspread.authorize(creds)
     aba = cliente.open_by_key(ID_PLANILHA).sheet1
 
-    # Garante que o cabeçalho exista na linha 1 se a planilha estiver em branco
     primeira_linha = aba.row_values(1)
     if not primeira_linha:
         aba.update(values=[COLUNAS], range_name="A1")
@@ -66,11 +109,21 @@ def salvar_planilha_completa(df):
     )
 
 
-st.title("Controle de Notas Fiscais Emitidas")
+# ==========================================
+# CABEÇALHO E BOTÃO DE SAIR
+# ==========================================
+col_titulo, col_sair = st.columns([6, 1])
+with col_titulo:
+    st.title("Controle de Notas Fiscais Emitidas")
+with col_sair:
+    st.write("")
+    if st.button("Sair"):
+        st.session_state["autenticado"] = False
+        st.rerun()
 
 aba_cadastro, aba_consulta, aba_edicao = st.tabs([
     "Cadastrar Nova Nota",
-    "Notas Emitidas",
+    "Notas Emitidas e Filtros",
     "Editar ou Excluir",
 ])
 
@@ -146,7 +199,7 @@ with aba_cadastro:
                     st.error(f"Erro ao salvar na planilha: {e}")
 
 # ==========================================
-# ABA 2: CONSULTAR TABELA
+# ABA 2: CONSULTAR TABELA E FILTRAR POR PERÍODO
 # ==========================================
 with aba_consulta:
     if st.button("Atualizar Dados da Planilha"):
@@ -157,16 +210,47 @@ with aba_consulta:
     if df_notas.empty:
         st.info("Nenhuma nota fiscal cadastrada até o momento.")
     else:
-        busca = st.text_input(
-            "Filtrar por Número NF, Cliente, CNPJ, Serviço ou Pedido:"
-        )
+        df_notas["_data_dt"] = pd.to_datetime(
+            df_notas["Data Emissão"], format="%d/%m/%Y", errors="coerce"
+        ).dt.date
+
+        datas_validas = df_notas["_data_dt"].dropna()
+        data_min = datas_validas.min() if not datas_validas.empty else date.today()
+        data_max = datas_validas.max() if not datas_validas.empty else date.today()
+
+        st.subheader("Filtros de Pesquisa")
+        f_col1, f_col2, f_col3 = st.columns([2, 1, 1])
+
+        with f_col1:
+            busca = st.text_input(
+                "Buscar por Número NF, Cliente, CNPJ, Serviço ou Pedido:"
+            )
+        with f_col2:
+            data_inicio = st.date_input(
+                "Data Inicial:", value=data_min, format="DD/MM/YYYY"
+            )
+        with f_col3:
+            data_fim = st.date_input(
+                "Data Final:", value=data_max, format="DD/MM/YYYY"
+            )
+
+        df_exibir = df_notas.copy()
+
+        # Filtro por período
+        df_exibir = df_exibir[
+            (df_exibir["_data_dt"].isna())
+            | (
+                (df_exibir["_data_dt"] >= data_inicio)
+                & (df_exibir["_data_dt"] <= data_fim)
+            )
+        ]
+
+        # Filtro por texto
         if busca:
-            filtro = df_notas.apply(
+            filtro_texto = df_exibir[COLUNAS].apply(
                 lambda row: busca.lower() in str(row).lower(), axis=1
             )
-            df_exibir = df_notas[filtro]
-        else:
-            df_exibir = df_notas
+            df_exibir = df_exibir[filtro_texto]
 
         colunas_visiveis = [c for c in COLUNAS if c != "ID"]
         st.dataframe(
@@ -175,14 +259,19 @@ with aba_consulta:
             hide_index=True,
         )
 
-        total = (
+        # Resumo financeiro do período filtrado
+        valores_num = (
             df_exibir["Valor Líquido (R$)"]
             .replace("", "0")
             .str.replace(",", ".")
             .astype(float)
-            .sum()
         )
-        st.markdown(f"### Total Líquido Listado: R$ {total:,.2f}")
+        total = valores_num.sum()
+        qtd_notas = len(df_exibir)
+
+        m1, m2 = st.columns(2)
+        m1.metric("Quantidade de Notas no Período", f"{qtd_notas}")
+        m2.metric("Total Líquido no Período", f"R$ {total:,.2f}")
 
         csv_download = (
             df_exibir[colunas_visiveis]
@@ -190,9 +279,9 @@ with aba_consulta:
             .encode("utf-8-sig")
         )
         st.download_button(
-            label="Baixar Tabela (CSV / Excel)",
+            label="Baixar Tabela Filtrada (CSV / Excel)",
             data=csv_download,
-            file_name="relatorio_notas_fiscais.csv",
+            file_name=f"notas_fiscais_{data_inicio}_a_{data_fim}.csv",
             mime="text/csv",
         )
 
