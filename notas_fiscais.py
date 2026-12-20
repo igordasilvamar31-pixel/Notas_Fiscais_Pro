@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import hashlib
 from datetime import date
 import gspread
 from google.oauth2.service_account import Credentials
@@ -11,28 +12,76 @@ st.set_page_config(
     layout="wide"
 )
 
-# --- TELA DE LOGIN ---
-USUARIOS_PADRAO = {
-    "ana": "1234",
-    "admin": "1234"
-}
+# --- CARREGAMENTO FLEXÍVEL DE USUÁRIOS DOS SECRETS ---
+def obter_usuarios_secrets():
+    usuarios = {}
+
+    # 1. Verifica todas as possíveis seções nos secrets
+    for secao in ["usuarios", "users", "credentials", "logins", "auth", "passwords"]:
+        if secao in st.secrets:
+            dados = st.secrets[secao]
+            if hasattr(dados, "items"):
+                for k, v in dados.items():
+                    if isinstance(v, dict) or hasattr(v, "items"):
+                        # Formato: [usuarios.ana] usuario = "Ana" / senha = "123"
+                        u_nome = str(v.get("usuario") or v.get("user") or v.get("username") or k).strip()
+                        u_senha = str(v.get("senha") or v.get("password") or v.get("pass") or "").strip()
+                        if u_senha:
+                            usuarios[u_nome.lower()] = {"nome": u_nome, "senha": u_senha}
+                    else:
+                        # Formato: [usuarios] ana = "123"
+                        u_nome = str(k).strip()
+                        usuarios[u_nome.lower()] = {"nome": u_nome, "senha": str(v).strip()}
+
+    # 2. Verifica chaves diretas na raiz dos secrets (ex: USER_ANA / PASS_ANA ou usuario / senha)
+    if not usuarios:
+        if "usuario" in st.secrets and "senha" in st.secrets:
+            u_nome = str(st.secrets["usuario"]).strip()
+            usuarios[u_nome.lower()] = {"nome": u_nome, "senha": str(st.secrets["senha"]).strip()}
+        elif "username" in st.secrets and "password" in st.secrets:
+            u_nome = str(st.secrets["username"]).strip()
+            usuarios[u_nome.lower()] = {"nome": u_nome, "senha": str(st.secrets["password"]).strip()}
+
+    return usuarios
+
+def verificar_senha(senha_digitada: str, senha_salva: str) -> bool:
+    s_dig = senha_digitada.strip()
+    s_salva = senha_salva.strip()
+    # Comparação direta (texto puro)
+    if s_dig == s_salva:
+        return True
+    # Comparação caso a senha nos secrets esteja em SHA-256
+    if hashlib.sha256(s_dig.encode()).hexdigest().lower() == s_salva.lower():
+        return True
+    return False
 
 def tela_login():
-    st.markdown("<h2 style='text-align: center;'>🔐 Login - Sistema de Notas Fiscais</h2>", unsafe_allow_html=True)
-    col_esq, col_centro, col_dir = st.columns([1, 1.5, 1])
+    st.markdown("<h2 style='text-align: center;'>🔐 Acesso ao Sistema de Notas Fiscais</h2>", unsafe_allow_html=True)
+    col_esq, col_centro, col_dir = st.columns([1, 1.4, 1])
+
+    usuarios_map = obter_usuarios_secrets()
 
     with col_centro:
         with st.form("form_login"):
-            usuario = st.text_input("Usuário")
-            senha = st.text_input("Senha", type="password")
+            # Se houver usuários cadastrados nos secrets, oferece caixa de seleção + opção de digitar
+            if usuarios_map:
+                opcoes_nomes = [dados["nome"] for dados in usuarios_map.values()]
+                usuario_escolhido = st.selectbox("Usuário", options=opcoes_nomes)
+            else:
+                usuario_escolhido = st.text_input("Usuário")
+
+            senha_digitada = st.text_input("Senha", type="password")
             entrar = st.form_submit_button("Entrar", use_container_width=True)
 
             if entrar:
-                usuarios_secrets = st.secrets.get("usuarios", USUARIOS_PADRAO)
-                user_clean = usuario.strip().lower()
-                if user_clean in usuarios_secrets and str(usuarios_secrets[user_clean]) == senha:
+                chave = usuario_escolhido.strip().lower()
+                if chave in usuarios_map and verificar_senha(senha_digitada, usuarios_map[chave]["senha"]):
                     st.session_state["autenticado"] = True
-                    st.session_state["usuario_logado"] = usuario.strip()
+                    st.session_state["usuario_logado"] = usuarios_map[chave]["nome"]
+                    st.rerun()
+                elif not usuarios_map and senha_digitada == st.secrets.get("APP_PASSWORD", "1234"):
+                    st.session_state["autenticado"] = True
+                    st.session_state["usuario_logado"] = usuario_escolhido.strip() or "Usuário"
                     st.rerun()
                 else:
                     st.error("Usuário ou senha inválidos.")
@@ -114,10 +163,13 @@ def fmt_moeda(valor: float) -> str:
 def fmt_copia_br(valor: float) -> str:
     return f"{valor:.2f}".replace(".", ",")
 
-# --- BARRA LATERAL (USUÁRIO E SAIR) ---
+# --- CABEÇALHO E BARRA LATERAL ---
+usuario_atual = st.session_state.get("usuario_logado", "Usuário")
+
 with st.sidebar:
-    st.write(f"👤 Usuário: **{st.session_state.get('usuario_logado', '')}**")
-    if st.button("Sair / Logout", use_container_width=True):
+    st.markdown(f"### 👤 Olá, **{usuario_atual}**!")
+    st.caption("Sessão ativa no sistema")
+    if st.button("🚪 Sair / Logout", use_container_width=True):
         st.session_state["autenticado"] = False
         st.session_state["usuario_logado"] = ""
         st.rerun()
@@ -130,7 +182,12 @@ except Exception as e:
     st.error(f"Erro ao conectar ao Google Sheets: {e}")
     st.stop()
 
-st.title("🧾 Gestão de Notas Fiscais e Impostos")
+col_titulo, col_user_top = st.columns([4, 1])
+with col_titulo:
+    st.title("🧾 Gestão de Notas Fiscais e Impostos")
+with col_user_top:
+    st.write("")
+    st.info(f"👤 **{usuario_atual}**")
 
 aba1, aba2, aba3 = st.tabs([
     "🧮 Cálculo de Impostos (Emissão)",
