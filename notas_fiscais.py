@@ -1,37 +1,44 @@
 import streamlit as st
 import pandas as pd
-import json
-from datetime import datetime, date
+from datetime import date
 import gspread
 from google.oauth2.service_account import Credentials
 
 # Configuração da Página
 st.set_page_config(
-    page_title="Controle de Notas Fiscais",
+    page_title="Sistema de Notas Fiscais",
     page_icon="🧾",
     layout="wide"
 )
 
-# --- AUTENTICAÇÃO SIMPLES ---
-def check_password():
-    if "password_correct" not in st.session_state:
-        st.session_state["password_correct"] = False
+# --- TELA DE LOGIN ---
+USUARIOS_PADRAO = {
+    "ana": "1234",
+    "admin": "1234"
+}
 
-    if st.session_state["password_correct"]:
-        return True
+def tela_login():
+    st.markdown("<h2 style='text-align: center;'>🔐 Login - Sistema de Notas Fiscais</h2>", unsafe_allow_html=True)
+    col_esq, col_centro, col_dir = st.columns([1, 1.5, 1])
 
-    st.title("🔒 Acesso Restrito - Notas Fiscais")
-    senha_digitada = st.text_input("Digite a senha de acesso:", type="password")
-    if st.button("Entrar"):
-        senha_esperada = st.secrets.get("APP_PASSWORD", "1234")
-        if senha_digitada == senha_esperada:
-            st.session_state["password_correct"] = True
-            st.rerun()
-        else:
-            st.error("Senha incorreta.")
-    return False
+    with col_centro:
+        with st.form("form_login"):
+            usuario = st.text_input("Usuário")
+            senha = st.text_input("Senha", type="password")
+            entrar = st.form_submit_button("Entrar", use_container_width=True)
 
-if not check_password():
+            if entrar:
+                usuarios_secrets = st.secrets.get("usuarios", USUARIOS_PADRAO)
+                user_clean = usuario.strip().lower()
+                if user_clean in usuarios_secrets and str(usuarios_secrets[user_clean]) == senha:
+                    st.session_state["autenticado"] = True
+                    st.session_state["usuario_logado"] = usuario.strip()
+                    st.rerun()
+                else:
+                    st.error("Usuário ou senha inválidos.")
+
+if not st.session_state.get("autenticado", False):
+    tela_login()
     st.stop()
 
 # --- CONEXÃO COM GOOGLE SHEETS ---
@@ -106,6 +113,14 @@ def fmt_moeda(valor: float) -> str:
 
 def fmt_copia_br(valor: float) -> str:
     return f"{valor:.2f}".replace(".", ",")
+
+# --- BARRA LATERAL (USUÁRIO E SAIR) ---
+with st.sidebar:
+    st.write(f"👤 Usuário: **{st.session_state.get('usuario_logado', '')}**")
+    if st.button("Sair / Logout", use_container_width=True):
+        st.session_state["autenticado"] = False
+        st.session_state["usuario_logado"] = ""
+        st.rerun()
 
 # --- INICIALIZAÇÃO ---
 try:
@@ -203,7 +218,6 @@ with aba1:
 
     st.divider()
 
-    # Resumo consolidado de impostos das notas já lançadas
     st.subheader("📑 Resumo de Impostos das Notas Lançadas")
     if df_notas.empty:
         st.write("Nenhuma nota fiscal cadastrada ainda.")
