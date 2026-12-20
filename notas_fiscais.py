@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import hashlib
 import json
+import unicodedata
 from datetime import date
 import gspread
 from google.oauth2.service_account import Credentials
@@ -12,6 +13,16 @@ st.set_page_config(
     page_icon="🧾",
     layout="wide"
 )
+
+# --- FUNÇÃO AUXILIAR PARA NORMALIZAR NOMES DE COLUNAS ---
+def normalizar_texto(txt: str) -> str:
+    txt = str(txt).strip().lower()
+    txt = unicodedata.normalize("NFKD", txt).encode("ASCII", "ignore").decode("ASCII")
+    for ch in [" ", "-", "/", "(", ")", "%", "."]:
+        txt = txt.replace(ch, "_")
+    while "__" in txt:
+        txt = txt.replace("__", "_")
+    return txt.strip("_")
 
 # --- CARREGAMENTO FLEXÍVEL DE USUÁRIOS DOS SECRETS ---
 def obter_usuarios_secrets():
@@ -90,7 +101,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
-COLUNAS = [
+COLUNAS_PADRAO = [
     "ID", "Data_Emissao", "Numero_NF", "Cliente", "CNPJ_CPF",
     "Descricao", "Valor_Bruto", "Reter_INSS", "ISS", "IRRF",
     "CSLL", "INSS", "PIS", "COFINS", "CBS_2027",
@@ -98,7 +109,6 @@ COLUNAS = [
 ]
 
 def obter_credenciais_google():
-    # Procura pela chave da conta de serviço em vários formatos possíveis nos secrets
     for chave_gcp in ["gcp_service_account", "google_credentials", "service_account", "gcp", "google"]:
         if chave_gcp in st.secrets:
             val = st.secrets[chave_gcp]
@@ -106,14 +116,12 @@ def obter_credenciais_google():
                 return json.loads(val)
             return dict(val)
 
-    # Caso as chaves do JSON tenham sido coladas diretamente na raiz do secrets.toml
     if "private_key" in st.secrets and "client_email" in st.secrets:
         return dict(st.secrets)
 
     raise KeyError("Credenciais da conta de serviço do Google não encontradas nos Secrets.")
 
 def abrir_planilha_flexivel(client):
-    # 1. Procura URL da planilha em diversas possíveis chaves
     chaves_url = [
         "SHEET_URL", "sheet_url", "SPREADSHEET_URL", "spreadsheet_url",
         "URL_PLANILHA", "url_planilha", "GOOGLE_SHEET_URL", "google_sheet_url", "url"
@@ -122,7 +130,6 @@ def abrir_planilha_flexivel(client):
         if chave in st.secrets and str(st.secrets[chave]).strip().startswith("http"):
             return client.open_by_url(str(st.secrets[chave]).strip())
 
-    # 2. Procura ID da planilha em diversas possíveis chaves
     chaves_id = [
         "SHEET_ID", "sheet_id", "SPREADSHEET_ID", "spreadsheet_id",
         "ID_PLANILHA", "id_planilha", "GOOGLE_SHEET_ID", "google_sheet_id"
@@ -131,7 +138,6 @@ def abrir_planilha_flexivel(client):
         if chave in st.secrets and str(st.secrets[chave]).strip():
             return client.open_by_key(str(st.secrets[chave]).strip())
 
-    # 3. Procura Nome da planilha em diversas possíveis chaves
     chaves_nome = [
         "SHEET_NAME", "sheet_name", "SPREADSHEET_NAME", "spreadsheet_name",
         "NOME_PLANILHA", "nome_planilha", "PLANILHA", "planilha"
@@ -140,7 +146,6 @@ def abrir_planilha_flexivel(client):
         if chave in st.secrets and str(st.secrets[chave]).strip():
             return client.open(str(st.secrets[chave]).strip())
 
-    # 4. Procura dentro de subseções como [gsheets] ou [sheets]
     for secao in ["gsheets", "sheets", "google_sheets", "planilha"]:
         if secao in st.secrets and hasattr(st.secrets[secao], "items"):
             sec = st.secrets[secao]
@@ -154,10 +159,8 @@ def abrir_planilha_flexivel(client):
                 if k in sec:
                     return client.open(str(sec[k]).strip())
 
-    # 5. Fallback automático: abre a primeira planilha compartilhada com a conta de serviço
     planilhas_disponiveis = client.openall()
     if planilhas_disponiveis:
-        # Prioriza planilha que tenha "nota" ou "fiscal" no nome, senão pega a primeira
         for p in planilhas_disponiveis:
             if "nota" in p.title.lower() or "fiscal" in p.title.lower():
                 return p
@@ -175,18 +178,89 @@ def conectar_planilha():
 
     cabecalho_atual = aba.row_values(1)
     if not cabecalho_atual:
-        aba.update("A1:R1", [COLUNAS])
+        aba.update("A1:R1", [COLUNAS_PADRAO])
     return aba
 
+def limpar_numero_br(serie: pd.Series) -> pd.Series:
+    def converter(val):
+        if pd.isna(val) or val == "":
+            return 0.0
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val).replace("R$", "").strip()
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            s = s.replace(",", ".")
+        try:
+            return float(s)
+        except ValueError:
+            return 0.0
+    return serie.apply(converter)
+
 def carregar_dados(aba):
-    registros = aba.get_all_records()
-    if not registros:
-        return pd.DataFrame(columns=COLUNAS)
-    df = pd.DataFrame(registros)
-    for col in ["Valor_Bruto", "ISS", "IRRF", "CSLL", "INSS", "PIS", "COFINS", "CBS_2027", "Total_Impostos", "Valor_Liquido"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-    return df
+    valores = aba.get_all_values()
+    if not valores or len(valores) < 2:
+        return pd.DataFrame(columns=COLUNAS_PADRAO), []
+
+    cabecalho_original = valores[0]
+    linhas = valores[1:]
+    df = pd.DataFrame(linhas, columns=cabecalho_original)
+
+    # Remove colunas totalmente vazias sem nome
+    df = df.loc[:, [str(c).strip() != "" for c in df.columns]]
+
+    # Mapeamento inteligente de colunas existentes na planilha do usuário
+    apelidos = {
+        "ID": ["id", "codigo", "cod"],
+        "Data_Emissao": ["data_emissao", "data", "emissao", "dt_emissao"],
+        "Numero_NF": ["numero_nf", "numero", "nf", "nfe", "nota", "numero_nota", "num_nf"],
+        "Cliente": ["cliente", "tomador", "razao_social", "nome_cliente", "empresa"],
+        "CNPJ_CPF": ["cnpj_cpf", "cnpj", "cpf", "documento"],
+        "Descricao": ["descricao", "servico", "historico", "discriminacao"],
+        "Valor_Bruto": ["valor_bruto", "valor", "bruto", "valor_total", "valor_servico"],
+        "Reter_INSS": ["reter_inss", "retencao_inss", "com_inss"],
+        "ISS": ["iss", "valor_iss"],
+        "IRRF": ["irrf", "ir", "valor_ir", "valor_irrf"],
+        "CSLL": ["csll", "valor_csll"],
+        "INSS": ["inss", "valor_inss"],
+        "PIS": ["pis", "valor_pis"],
+        "COFINS": ["cofins", "valor_cofins"],
+        "CBS_2027": ["cbs_2027", "cbs", "valor_cbs"],
+        "Total_Impostos": ["total_impostos", "impostos", "total_retencoes", "retencoes"],
+        "Valor_Liquido": ["valor_liquido", "liquido", "valor_liq"],
+        "Status": ["status", "situacao", "estado"]
+    }
+
+    mapa_renomear = {}
+    for col_real in df.columns:
+        norm = normalizar_texto(col_real)
+        for col_padrao, lista_apelidos in apelidos.items():
+            if norm in lista_apelidos and col_padrao not in mapa_renomear.values():
+                mapa_renomear[col_real] = col_padrao
+                break
+
+    df = df.rename(columns=mapa_renomear)
+
+    # Garante que todas as colunas esperadas existam no DataFrame sem gerar KeyError
+    for col in COLUNAS_PADRAO:
+        if col not in df.columns:
+            if col == "Status":
+                df[col] = "Emitida"
+            elif col in ["Valor_Bruto", "ISS", "IRRF", "CSLL", "INSS", "PIS", "COFINS", "CBS_2027", "Total_Impostos", "Valor_Liquido"]:
+                df[col] = 0.0
+            else:
+                df[col] = ""
+
+    # Converte colunas numéricas com segurança (suporta formato R$ 1.234,56)
+    cols_numericas = ["Valor_Bruto", "ISS", "IRRF", "CSLL", "INSS", "PIS", "COFINS", "CBS_2027", "Total_Impostos", "Valor_Liquido"]
+    for col in cols_numericas:
+        df[col] = limpar_numero_br(df[col])
+
+    # Preenche Status vazios como "Emitida"
+    df["Status"] = df["Status"].replace("", "Emitida").fillna("Emitida")
+
+    return df, cabecalho_original
 
 def calcular_impostos(valor_bruto: float, ano: int, reter_inss: bool):
     iss = round(valor_bruto * 0.05, 2)
@@ -238,7 +312,7 @@ with st.sidebar:
 # --- INICIALIZAÇÃO ---
 try:
     aba_sheets = conectar_planilha()
-    df_notas = carregar_dados(aba_sheets)
+    df_notas, cabecalho_planilha = carregar_dados(aba_sheets)
 except Exception as e:
     st.error(f"Erro ao conectar ao Google Sheets: {e}")
     st.stop()
@@ -340,7 +414,7 @@ with aba1:
     if df_notas.empty:
         st.write("Nenhuma nota fiscal cadastrada ainda.")
     else:
-        notas_ativas = df_notas[df_notas["Status"] != "Cancelada"]
+        notas_ativas = df_notas[df_notas["Status"].astype(str).str.lower() != "cancelada"]
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total Bruto Emitido", fmt_moeda(notas_ativas["Valor_Bruto"].sum()))
         m2.metric("Total ISS (5%)", fmt_moeda(notas_ativas["ISS"].sum()))
@@ -389,28 +463,69 @@ with aba2:
                 st.warning("Preencha o Número da NF, o Cliente e um Valor Bruto maior que zero.")
             else:
                 impostos = calcular_impostos(valor_bruto_form, data_emissao.year, reter_inss_form)
-                novo_id = int(df_notas["ID"].max()) + 1 if not df_notas.empty and "ID" in df_notas.columns else 1
 
-                nova_linha = [
-                    novo_id,
-                    data_emissao.strftime("%Y-%m-%d"),
-                    numero_nf.strip(),
-                    cliente.strip(),
-                    cnpj_cpf.strip(),
-                    descricao.strip(),
-                    valor_bruto_form,
-                    "Sim" if reter_inss_form else "Não",
-                    impostos["ISS"],
-                    impostos["IRRF"],
-                    impostos["CSLL"],
-                    impostos["INSS"],
-                    impostos["PIS"],
-                    impostos["COFINS"],
-                    impostos["CBS_2027"],
-                    impostos["Total_Impostos"],
-                    impostos["Valor_Liquido"],
-                    status_nf
-                ]
+                ids_numericos = pd.to_numeric(df_notas["ID"], errors="coerce").dropna() if not df_notas.empty else pd.Series(dtype=float)
+                novo_id = int(ids_numericos.max()) + 1 if not ids_numericos.empty else len(df_notas) + 1
+
+                dados_novos = {
+                    "ID": novo_id,
+                    "Data_Emissao": data_emissao.strftime("%Y-%m-%d"),
+                    "Numero_NF": numero_nf.strip(),
+                    "Cliente": cliente.strip(),
+                    "CNPJ_CPF": cnpj_cpf.strip(),
+                    "Descricao": descricao.strip(),
+                    "Valor_Bruto": valor_bruto_form,
+                    "Reter_INSS": "Sim" if reter_inss_form else "Não",
+                    "ISS": impostos["ISS"],
+                    "IRRF": impostos["IRRF"],
+                    "CSLL": impostos["CSLL"],
+                    "INSS": impostos["INSS"],
+                    "PIS": impostos["PIS"],
+                    "COFINS": impostos["COFINS"],
+                    "CBS_2027": impostos["CBS_2027"],
+                    "Total_Impostos": impostos["Total_Impostos"],
+                    "Valor_Liquido": impostos["Valor_Liquido"],
+                    "Status": status_nf
+                }
+
+                # Respeita a ordem exata das colunas já existentes na sua planilha
+                if cabecalho_planilha:
+                    nova_linha = []
+                    for col_orig in cabecalho_planilha:
+                        norm = normalizar_texto(col_orig)
+                        valor_celula = ""
+                        for chave_padrao, val in dados_novos.items():
+                            if norm == normalizar_texto(chave_padrao):
+                                valor_celula = val
+                                break
+                        if valor_celula == "":
+                            # Verifica apelidos comuns caso o cabeçalho original use outro nome
+                            if norm in ["data", "emissao", "dt_emissao"]:
+                                valor_celula = dados_novos["Data_Emissao"]
+                            elif norm in ["numero", "nf", "nfe", "nota", "numero_nota"]:
+                                valor_celula = dados_novos["Numero_NF"]
+                            elif norm in ["tomador", "razao_social", "nome_cliente", "empresa"]:
+                                valor_celula = dados_novos["Cliente"]
+                            elif norm in ["cnpj", "cpf", "documento"]:
+                                valor_celula = dados_novos["CNPJ_CPF"]
+                            elif norm in ["servico", "historico", "discriminacao"]:
+                                valor_celula = dados_novos["Descricao"]
+                            elif norm in ["valor", "bruto", "valor_total", "valor_servico"]:
+                                valor_celula = dados_novos["Valor_Bruto"]
+                            elif norm in ["ir", "valor_ir", "valor_irrf"]:
+                                valor_celula = dados_novos["IRRF"]
+                            elif norm in ["cbs", "valor_cbs"]:
+                                valor_celula = dados_novos["CBS_2027"]
+                            elif norm in ["impostos", "total_retencoes", "retencoes"]:
+                                valor_celula = dados_novos["Total_Impostos"]
+                            elif norm in ["liquido", "valor_liq"]:
+                                valor_celula = dados_novos["Valor_Liquido"]
+                            elif norm in ["situacao", "estado"]:
+                                valor_celula = dados_novos["Status"]
+                        nova_linha.append(valor_celula)
+                else:
+                    nova_linha = [dados_novos[c] for c in COLUNAS_PADRAO]
+
                 aba_sheets.append_row(nova_linha)
                 st.success(f"Nota Fiscal #{numero_nf} salva com sucesso!")
                 st.rerun()
@@ -423,10 +538,11 @@ with aba3:
     if df_notas.empty:
         st.info("Nenhuma nota fiscal registrada na planilha.")
     else:
+        opcoes_status = df_notas["Status"].unique().tolist()
         filtro_status = st.multiselect(
             "Filtrar por Status",
-            options=df_notas["Status"].unique().tolist(),
-            default=df_notas["Status"].unique().tolist()
+            options=opcoes_status,
+            default=opcoes_status
         )
         df_filtrado = df_notas[df_notas["Status"].isin(filtro_status)]
         st.dataframe(df_filtrado, use_container_width=True, hide_index=True)
