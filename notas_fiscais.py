@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import hashlib
+import json
 from datetime import date
 import gspread
 from google.oauth2.service_account import Credentials
@@ -16,24 +17,20 @@ st.set_page_config(
 def obter_usuarios_secrets():
     usuarios = {}
 
-    # 1. Verifica todas as possíveis seções nos secrets
     for secao in ["usuarios", "users", "credentials", "logins", "auth", "passwords"]:
         if secao in st.secrets:
             dados = st.secrets[secao]
             if hasattr(dados, "items"):
                 for k, v in dados.items():
                     if isinstance(v, dict) or hasattr(v, "items"):
-                        # Formato: [usuarios.ana] usuario = "Ana" / senha = "123"
                         u_nome = str(v.get("usuario") or v.get("user") or v.get("username") or k).strip()
                         u_senha = str(v.get("senha") or v.get("password") or v.get("pass") or "").strip()
                         if u_senha:
                             usuarios[u_nome.lower()] = {"nome": u_nome, "senha": u_senha}
                     else:
-                        # Formato: [usuarios] ana = "123"
                         u_nome = str(k).strip()
                         usuarios[u_nome.lower()] = {"nome": u_nome, "senha": str(v).strip()}
 
-    # 2. Verifica chaves diretas na raiz dos secrets (ex: USER_ANA / PASS_ANA ou usuario / senha)
     if not usuarios:
         if "usuario" in st.secrets and "senha" in st.secrets:
             u_nome = str(st.secrets["usuario"]).strip()
@@ -47,10 +44,8 @@ def obter_usuarios_secrets():
 def verificar_senha(senha_digitada: str, senha_salva: str) -> bool:
     s_dig = senha_digitada.strip()
     s_salva = senha_salva.strip()
-    # Comparação direta (texto puro)
     if s_dig == s_salva:
         return True
-    # Comparação caso a senha nos secrets esteja em SHA-256
     if hashlib.sha256(s_dig.encode()).hexdigest().lower() == s_salva.lower():
         return True
     return False
@@ -63,7 +58,6 @@ def tela_login():
 
     with col_centro:
         with st.form("form_login"):
-            # Se houver usuários cadastrados nos secrets, oferece caixa de seleção + opção de digitar
             if usuarios_map:
                 opcoes_nomes = [dados["nome"] for dados in usuarios_map.values()]
                 usuario_escolhido = st.selectbox("Usuário", options=opcoes_nomes)
@@ -90,7 +84,7 @@ if not st.session_state.get("autenticado", False):
     tela_login()
     st.stop()
 
-# --- CONEXÃO COM GOOGLE SHEETS ---
+# --- CONEXÃO FLEXÍVEL COM GOOGLE SHEETS ---
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive"
@@ -103,17 +97,84 @@ COLUNAS = [
     "Total_Impostos", "Valor_Liquido", "Status"
 ]
 
+def obter_credenciais_google():
+    # Procura pela chave da conta de serviço em vários formatos possíveis nos secrets
+    for chave_gcp in ["gcp_service_account", "google_credentials", "service_account", "gcp", "google"]:
+        if chave_gcp in st.secrets:
+            val = st.secrets[chave_gcp]
+            if isinstance(val, str):
+                return json.loads(val)
+            return dict(val)
+
+    # Caso as chaves do JSON tenham sido coladas diretamente na raiz do secrets.toml
+    if "private_key" in st.secrets and "client_email" in st.secrets:
+        return dict(st.secrets)
+
+    raise KeyError("Credenciais da conta de serviço do Google não encontradas nos Secrets.")
+
+def abrir_planilha_flexivel(client):
+    # 1. Procura URL da planilha em diversas possíveis chaves
+    chaves_url = [
+        "SHEET_URL", "sheet_url", "SPREADSHEET_URL", "spreadsheet_url",
+        "URL_PLANILHA", "url_planilha", "GOOGLE_SHEET_URL", "google_sheet_url", "url"
+    ]
+    for chave in chaves_url:
+        if chave in st.secrets and str(st.secrets[chave]).strip().startswith("http"):
+            return client.open_by_url(str(st.secrets[chave]).strip())
+
+    # 2. Procura ID da planilha em diversas possíveis chaves
+    chaves_id = [
+        "SHEET_ID", "sheet_id", "SPREADSHEET_ID", "spreadsheet_id",
+        "ID_PLANILHA", "id_planilha", "GOOGLE_SHEET_ID", "google_sheet_id"
+    ]
+    for chave in chaves_id:
+        if chave in st.secrets and str(st.secrets[chave]).strip():
+            return client.open_by_key(str(st.secrets[chave]).strip())
+
+    # 3. Procura Nome da planilha em diversas possíveis chaves
+    chaves_nome = [
+        "SHEET_NAME", "sheet_name", "SPREADSHEET_NAME", "spreadsheet_name",
+        "NOME_PLANILHA", "nome_planilha", "PLANILHA", "planilha"
+    ]
+    for chave in chaves_nome:
+        if chave in st.secrets and str(st.secrets[chave]).strip():
+            return client.open(str(st.secrets[chave]).strip())
+
+    # 4. Procura dentro de subseções como [gsheets] ou [sheets]
+    for secao in ["gsheets", "sheets", "google_sheets", "planilha"]:
+        if secao in st.secrets and hasattr(st.secrets[secao], "items"):
+            sec = st.secrets[secao]
+            for k in ["url", "sheet_url", "spreadsheet_url", "SHEET_URL"]:
+                if k in sec:
+                    return client.open_by_url(str(sec[k]).strip())
+            for k in ["id", "sheet_id", "spreadsheet_id", "SHEET_ID"]:
+                if k in sec:
+                    return client.open_by_key(str(sec[k]).strip())
+            for k in ["name", "sheet_name", "spreadsheet_name", "SHEET_NAME"]:
+                if k in sec:
+                    return client.open(str(sec[k]).strip())
+
+    # 5. Fallback automático: abre a primeira planilha compartilhada com a conta de serviço
+    planilhas_disponiveis = client.openall()
+    if planilhas_disponiveis:
+        # Prioriza planilha que tenha "nota" ou "fiscal" no nome, senão pega a primeira
+        for p in planilhas_disponiveis:
+            if "nota" in p.title.lower() or "fiscal" in p.title.lower():
+                return p
+        return planilhas_disponiveis[0]
+
+    raise ValueError("Nenhuma planilha encontrada. Compartilhe a planilha do Google Sheets com o e-mail da conta de serviço ou adicione SHEET_URL nos Secrets.")
+
 @st.cache_resource
 def conectar_planilha():
-    creds_dict = dict(st.secrets["gcp_service_account"])
+    creds_dict = obter_credenciais_google()
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     client = gspread.authorize(creds)
-    sheet_url = st.secrets["SHEET_URL"]
-    planilha = client.open_by_url(sheet_url)
+    planilha = abrir_planilha_flexivel(client)
     aba = planilha.sheet1
 
     cabecalho_atual = aba.row_values(1)
-    if cabecalho_atual != COLUNAS:
+    if not cabecalho_atual:
         aba.update("A1:R1", [COLUNAS])
     return aba
 
