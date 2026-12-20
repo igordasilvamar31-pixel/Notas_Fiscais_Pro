@@ -32,6 +32,21 @@ COLUNAS_CLIENTES = [
     "Contato / Observação",
 ]
 
+NOMES_MESES = {
+    1: "01 - Janeiro",
+    2: "02 - Fevereiro",
+    3: "03 - Março",
+    4: "04 - Abril",
+    5: "05 - Maio",
+    6: "06 - Junho",
+    7: "07 - Julho",
+    8: "08 - Agosto",
+    9: "09 - Setembro",
+    10: "10 - Outubro",
+    11: "11 - Novembro",
+    12: "12 - Dezembro",
+}
+
 
 # ==========================================
 # CONTROLE DE ACESSO (MÚLTIPLOS USUÁRIOS)
@@ -88,7 +103,7 @@ def conectar_planilha():
     cliente = gspread.authorize(creds)
     planilha = cliente.open_by_key(ID_PLANILHA)
 
-    # 1. Aba principal de Notas Fiscais (migra coluna CNPJ -> CPF/CNPJ automaticamente)
+    # 1. Aba principal de Notas Fiscais
     aba_notas = planilha.sheet1
     primeira_linha_notas = aba_notas.row_values(1)
     if not primeira_linha_notas:
@@ -112,7 +127,7 @@ def conectar_planilha():
         else:
             aba_notas.update(values=[COLUNAS_NOTAS], range_name="A1")
 
-    # 2. Aba de Cadastro de Clientes (cria ou migra CNPJ -> Tipo + CPF/CNPJ)
+    # 2. Aba de Cadastro de Clientes
     try:
         aba_clientes = planilha.worksheet("Clientes")
     except gspread.exceptions.WorksheetNotFound:
@@ -236,6 +251,24 @@ def enviar_pdf_apps_script(arquivo_uploaded, numero_nf):
         )
 
 
+def preparar_dataframe_com_competencia(df):
+    """Adiciona colunas auxiliares de Ano, Mês e Valor Numérico a partir da Data Emissão."""
+    df_proc = df.copy()
+    df_proc["Data_Emissao_dt"] = pd.to_datetime(
+        df_proc["Data Emissão"], format="%d/%m/%Y", errors="coerce"
+    )
+    df_proc["Ano"] = df_proc["Data_Emissao_dt"].dt.year.fillna(0).astype(int)
+    df_proc["Mes_Num"] = df_proc["Data_Emissao_dt"].dt.month.fillna(0).astype(int)
+    df_proc["Mês"] = df_proc["Mes_Num"].map(NOMES_MESES).fillna("Sem Data")
+    df_proc["Valor Numérico"] = (
+        df_proc["Valor Líquido (R$)"]
+        .replace("", "0")
+        .str.replace(",", ".")
+        .astype(float)
+    )
+    return df_proc
+
+
 # ==========================================
 # CABEÇALHO DO SISTEMA
 # ==========================================
@@ -249,11 +282,12 @@ with col_sair:
         st.session_state["usuario_logado"] = None
         st.rerun()
 
-aba_clientes, aba_cadastro, aba_consulta, aba_edicao = st.tabs([
+aba_clientes, aba_cadastro, aba_consulta, aba_impostos, aba_edicao = st.tabs([
     "1. Cadastro de Clientes",
     "2. Cadastrar Nova Nota",
-    "3. Notas Emitidas e Gráficos",
-    "4. Editar ou Excluir",
+    "3. Notas por Mês/Ano e Gráficos",
+    "4. Cálculo de Impostos",
+    "5. Editar ou Excluir",
 ])
 
 # ==========================================
@@ -263,7 +297,6 @@ with aba_clientes:
     st.subheader("Cadastrar Novo Cliente")
     df_clientes = carregar_clientes()
 
-    # Seletor fora do formulário para alternar rótulos instantaneamente
     tipo_pessoa = st.radio(
         "Tipo de Cliente:",
         options=["Pessoa Jurídica (CNPJ)", "Pessoa Física (CPF)"],
@@ -303,7 +336,9 @@ with aba_clientes:
             doc_numeros = "".join(filter(str.isdigit, doc_limpo))
 
             if not nome_limpo or not doc_limpo:
-                st.error(f"Preencha o {label_nome.replace(' *', '')} e o {label_doc.replace(' *', '')}.")
+                st.error(
+                    f"Preencha o {label_nome.replace(' *', '')} e o {label_doc.replace(' *', '')}."
+                )
             elif eh_pf and len(doc_numeros) != 11:
                 st.error("O CPF deve conter exatamente 11 dígitos.")
             elif not eh_pf and len(doc_numeros) != 14:
@@ -527,54 +562,54 @@ with aba_cadastro:
 
 
 # ==========================================
-# ABA 3: CONSULTAR TABELA, FILTROS E GRÁFICOS
+# ABA 3: NOTAS SEPARADAS POR MÊS/ANO E GRÁFICOS
 # ==========================================
 with aba_consulta:
-    if st.button("Atualizar Dados da Planilha"):
+    if st.button("Atualizar Dados da Planilha", key="btn_atualizar_consulta"):
         st.rerun()
 
-    df_notas = carregar_notas()
+    df_notas_bruto = carregar_notas()
 
-    if df_notas.empty:
+    if df_notas_bruto.empty:
         st.info("Nenhuma nota fiscal cadastrada até o momento.")
     else:
-        st.subheader("Filtros de Pesquisa")
-        col_f1, col_f2, col_f3, col_f4 = st.columns([2, 1, 1, 1])
+        df_notas = preparar_dataframe_com_competencia(df_notas_bruto)
+
+        st.subheader("Filtrar por Competência (Data de Emissão)")
+        col_f1, col_f2, col_f3 = st.columns([1, 1, 2])
+
+        anos_disponiveis = sorted(
+            [a for a in df_notas["Ano"].unique() if a > 0], reverse=True
+        )
+        opcoes_ano = ["Todos os Anos"] + [str(a) for a in anos_disponiveis]
 
         with col_f1:
+            ano_selecionado = st.selectbox(
+                "Ano de Emissão:",
+                options=opcoes_ano,
+                index=1 if len(opcoes_ano) > 1 else 0,
+            )
+
+        opcoes_mes = ["Todos os Meses"] + list(NOMES_MESES.values())
+        with col_f2:
+            mes_selecionado = st.selectbox(
+                "Mês de Emissão:",
+                options=opcoes_mes,
+                index=0,
+            )
+
+        with col_f3:
             busca = st.text_input(
                 "Buscar por Número NF, Cliente, CPF/CNPJ, Serviço ou Pedido:"
             )
-        with col_f2:
-            tipo_data_filtro = st.selectbox(
-                "Filtrar período por:", ["Data Emissão", "Data Vencimento"]
-            )
 
-        datas_convertidas = pd.to_datetime(
-            df_notas[tipo_data_filtro], format="%d/%m/%Y", errors="coerce"
-        ).dt.date
-        datas_validas = datas_convertidas.dropna()
+        df_exibir = df_notas.copy()
 
-        data_min_padrao = (
-            datas_validas.min() if not datas_validas.empty else date.today()
-        )
-        data_max_padrao = (
-            datas_validas.max() if not datas_validas.empty else date.today()
-        )
+        if ano_selecionado != "Todos os Anos":
+            df_exibir = df_exibir[df_exibir["Ano"] == int(ano_selecionado)]
 
-        with col_f3:
-            data_inicio = st.date_input(
-                "Data Inicial:", value=data_min_padrao, format="DD/MM/YYYY"
-            )
-        with col_f4:
-            data_fim = st.date_input(
-                "Data Final:", value=data_max_padrao, format="DD/MM/YYYY"
-            )
-
-        mascara_data = (datas_convertidas >= data_inicio) & (
-            datas_convertidas <= data_fim
-        )
-        df_exibir = df_notas[mascara_data].copy()
+        if mes_selecionado != "Todos os Meses":
+            df_exibir = df_exibir[df_exibir["Mês"] == mes_selecionado]
 
         if busca:
             filtro_texto = df_exibir.apply(
@@ -582,23 +617,38 @@ with aba_consulta:
             )
             df_exibir = df_exibir[filtro_texto]
 
-        df_exibir["Valor Numérico"] = (
-            df_exibir["Valor Líquido (R$)"]
-            .replace("", "0")
-            .str.replace(",", ".")
-            .astype(float)
-        )
-
         total = df_exibir["Valor Numérico"].sum()
         qtd_notas = len(df_exibir)
         ticket_medio = total / qtd_notas if qtd_notas > 0 else 0.0
 
         m1, m2, m3 = st.columns(3)
-        m1.metric("Notas no Período", f"{qtd_notas}")
-        m2.metric("Total Líquido Filtrado", f"R$ {total:,.2f}")
+        m1.metric("Notas Encontradas", f"{qtd_notas}")
+        m2.metric("Total Líquido no Período", f"R$ {total:,.2f}")
         m3.metric("Ticket Médio", f"R$ {ticket_medio:,.2f}")
 
-        colunas_visiveis = [c for c in COLUNAS_NOTAS if c != "ID"]
+        if mes_selecionado == "Todos os Meses" and not df_exibir.empty:
+            with st.expander("Ver Resumo Consolidado Mês a Mês", expanded=True):
+                resumo_mensal = (
+                    df_exibir.groupby(["Ano", "Mes_Num", "Mês"], as_index=False)
+                    .agg(
+                        Qtd_Notas=("ID", "count"),
+                        Total_Faturado=("Valor Numérico", "sum"),
+                    )
+                    .sort_values(by=["Ano", "Mes_Num"], ascending=[False, True])
+                )
+                resumo_mensal["Total (R$)"] = resumo_mensal["Total_Faturado"].apply(
+                    lambda x: f"R$ {x:,.2f}"
+                )
+                st.dataframe(
+                    resumo_mensal[["Ano", "Mês", "Qtd_Notas", "Total (R$)"]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+        st.markdown("### Relação Detalhada das Notas Fiscais")
+        colunas_visiveis = ["Ano", "Mês"] + [
+            c for c in COLUNAS_NOTAS if c != "ID"
+        ]
         st.dataframe(
             df_exibir[colunas_visiveis],
             use_container_width=True,
@@ -615,10 +665,13 @@ with aba_consulta:
             .to_csv(index=False, sep=";")
             .encode("utf-8-sig")
         )
+        nome_arq_csv = f"notas_{ano_selecionado}_{mes_selecionado[:2]}.csv".replace(
+            " ", "_"
+        )
         st.download_button(
             label="Baixar Tabela Filtrada (CSV / Excel)",
             data=csv_download,
-            file_name=f"notas_{data_inicio.strftime('%d-%m-%Y')}_a_{data_fim.strftime('%d-%m-%Y')}.csv",
+            file_name=nome_arq_csv,
             mime="text/csv",
         )
 
@@ -630,16 +683,11 @@ with aba_consulta:
 
             with col_g1:
                 st.markdown("**Faturamento Mensal (por Data de Emissão)**")
-                df_grafico = df_exibir.copy()
-                df_grafico["Data_dt"] = pd.to_datetime(
-                    df_grafico["Data Emissão"], format="%d/%m/%Y", errors="coerce"
-                )
-                df_grafico = df_grafico.dropna(subset=["Data_dt"])
-
+                df_grafico = df_exibir.dropna(subset=["Data_Emissao_dt"]).copy()
                 if not df_grafico.empty:
-                    df_grafico["Mês/Ano"] = df_grafico["Data_dt"].dt.to_period(
-                        "M"
-                    )
+                    df_grafico["Mês/Ano"] = df_grafico[
+                        "Data_Emissao_dt"
+                    ].dt.to_period("M")
                     faturamento_mensal = (
                         df_grafico.groupby("Mês/Ano")["Valor Numérico"]
                         .sum()
@@ -662,7 +710,218 @@ with aba_consulta:
 
 
 # ==========================================
-# ABA 4: EDITAR OU EXCLUIR REGISTROS
+# ABA 4: CÁLCULO DE IMPOSTOS (REGIME 2026 vs 2027+)
+# ==========================================
+with aba_impostos:
+    st.subheader("Apuração e Cálculo de Impostos sobre Notas Emitidas")
+    st.caption(
+        "O sistema ajusta automaticamente a regra tributária conforme o ano de emissão da nota: até 2026 aplica PIS (0,65%) e COFINS (3,00%); a partir de 2027 substitui PIS e COFINS pela CBS (10,45%), mantendo IR (1,50%), CSLL (1,00%), INSS (11,00%) e ISS (5,00%)."
+    )
+
+    df_notas_imp_bruto = carregar_notas()
+
+    if df_notas_imp_bruto.empty:
+        st.info("Cadastre notas fiscais primeiro para calcular os impostos.")
+    else:
+        df_notas_imp = preparar_dataframe_com_competencia(df_notas_imp_bruto)
+
+        col_i1, col_i2, col_i3 = st.columns([1, 1, 2])
+        anos_imp = sorted(
+            [a for a in df_notas_imp["Ano"].unique() if a > 0], reverse=True
+        )
+        opcoes_ano_imp = ["Todos os Anos"] + [str(a) for a in anos_imp]
+
+        with col_i1:
+            ano_imp_sel = st.selectbox(
+                "Ano de Competência:",
+                options=opcoes_ano_imp,
+                index=1 if len(opcoes_ano_imp) > 1 else 0,
+                key="sel_ano_imposto",
+            )
+
+        opcoes_mes_imp = ["Todos os Meses"] + list(NOMES_MESES.values())
+        with col_i2:
+            mes_imp_sel = st.selectbox(
+                "Mês de Competência:",
+                options=opcoes_mes_imp,
+                index=0,
+                key="sel_mes_imposto",
+            )
+
+        with col_i3:
+            clientes_imp = ["Todos os Clientes"] + sorted(
+                df_notas_imp["Cliente"].unique().tolist()
+            )
+            cliente_imp_sel = st.selectbox(
+                "Filtrar por Cliente (Opcional):",
+                options=clientes_imp,
+                key="sel_cli_imposto",
+            )
+
+        # Alíquotas configuráveis
+        with st.expander("Ajustar Alíquotas (%) se necessário", expanded=False):
+            ca1, ca2, ca3, ca4, ca5, ca6, ca7 = st.columns(7)
+            aliq_ir = ca1.number_input("IR (%)", value=1.50, step=0.05, format="%.2f")
+            aliq_csll = ca2.number_input(
+                "CSLL (%)", value=1.00, step=0.05, format="%.2f"
+            )
+            aliq_pis = ca3.number_input(
+                "PIS até 2026 (%)", value=0.65, step=0.05, format="%.2f"
+            )
+            aliq_cofins = ca4.number_input(
+                "COFINS até 2026 (%)", value=3.00, step=0.05, format="%.2f"
+            )
+            aliq_cbs = ca5.number_input(
+                "CBS 2027+ (%)", value=10.45, step=0.05, format="%.2f"
+            )
+            aliq_inss = ca6.number_input(
+                "INSS (%)", value=11.00, step=0.50, format="%.2f"
+            )
+            aliq_iss = ca7.number_input("ISS (%)", value=5.00, step=0.50, format="%.2f")
+
+        # Aplicar filtros de competência e cliente
+        df_calc = df_notas_imp.copy()
+        if ano_imp_sel != "Todos os Anos":
+            df_calc = df_calc[df_calc["Ano"] == int(ano_imp_sel)]
+        if mes_imp_sel != "Todos os Meses":
+            df_calc = df_calc[df_calc["Mês"] == mes_imp_sel]
+        if cliente_imp_sel != "Todos os Clientes":
+            df_calc = df_calc[df_calc["Cliente"] == cliente_imp_sel]
+
+        if df_calc.empty:
+            st.warning("Nenhuma nota encontrada para o período selecionado.")
+        else:
+            st.markdown("**Selecione os impostos aplicáveis a estas notas:**")
+            chk1, chk2, chk3, chk4, chk5, chk6 = st.columns(6)
+            usar_ir = chk1.checkbox(f"IR ({aliq_ir:.2f}%)", value=True)
+            usar_csll = chk2.checkbox(f"CSLL ({aliq_csll:.2f}%)", value=True)
+            usar_pis_cofins = chk3.checkbox(
+                f"PIS/COFINS ({aliq_pis + aliq_cofins:.2f}% até 2026)", value=True
+            )
+            usar_cbs = chk4.checkbox(f"CBS ({aliq_cbs:.2f}% 2027+)", value=True)
+            usar_inss = chk5.checkbox(f"INSS ({aliq_inss:.2f}%)", value=True)
+            usar_iss = chk6.checkbox(f"ISS ({aliq_iss:.2f}%)", value=True)
+
+            # Máscara por ano da nota (2027 em diante substitui PIS/COFINS por CBS)
+            eh_2027_ou_mais = df_calc["Ano"] >= 2027
+            ate_2026 = ~eh_2027_ou_mais
+
+            df_calc["Base Cálculo (R$)"] = df_calc["Valor Numérico"]
+            df_calc["IR (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_ir / 100.0) if usar_ir else 0.0
+            )
+            df_calc["CSLL (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_csll / 100.0) if usar_csll else 0.0
+            )
+            df_calc["PIS (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_pis / 100.0) * ate_2026
+                if usar_pis_cofins
+                else 0.0
+            )
+            df_calc["COFINS (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_cofins / 100.0) * ate_2026
+                if usar_pis_cofins
+                else 0.0
+            )
+            df_calc["CBS (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_cbs / 100.0) * eh_2027_ou_mais
+                if usar_cbs
+                else 0.0
+            )
+            df_calc["INSS (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_inss / 100.0) if usar_inss else 0.0
+            )
+            df_calc["ISS (R$)"] = (
+                df_calc["Base Cálculo (R$)"] * (aliq_iss / 100.0) if usar_iss else 0.0
+            )
+
+            df_calc["Total Impostos (R$)"] = (
+                df_calc["IR (R$)"]
+                + df_calc["CSLL (R$)"]
+                + df_calc["PIS (R$)"]
+                + df_calc["COFINS (R$)"]
+                + df_calc["CBS (R$)"]
+                + df_calc["INSS (R$)"]
+                + df_calc["ISS (R$)"]
+            )
+            df_calc["Saldo Após Impostos (R$)"] = (
+                df_calc["Base Cálculo (R$)"] - df_calc["Total Impostos (R$)"]
+            )
+
+            soma_base = df_calc["Base Cálculo (R$)"].sum()
+            soma_ir = df_calc["IR (R$)"].sum()
+            soma_csll = df_calc["CSLL (R$)"].sum()
+            soma_pis = df_calc["PIS (R$)"].sum()
+            soma_cofins = df_calc["COFINS (R$)"].sum()
+            soma_cbs = df_calc["CBS (R$)"].sum()
+            soma_inss = df_calc["INSS (R$)"].sum()
+            soma_iss = df_calc["ISS (R$)"].sum()
+            soma_impostos = df_calc["Total Impostos (R$)"].sum()
+            soma_saldo = df_calc["Saldo Após Impostos (R$)"].sum()
+            aliquota_total_efetiva = (
+                (soma_impostos / soma_base * 100) if soma_base > 0 else 0.0
+            )
+
+            st.divider()
+            st.markdown("### Resumo Consolidado de Impostos no Período")
+
+            r1, r2, r3 = st.columns(3)
+            r1.metric("Total das Notas (Base)", f"R$ {soma_base:,.2f}")
+            r2.metric(
+                f"Total de Impostos ({aliquota_total_efetiva:.2f}%)",
+                f"R$ {soma_impostos:,.2f}",
+            )
+            r3.metric("Valor Líquido Após Impostos", f"R$ {soma_saldo:,.2f}")
+
+            t1, t2, t3, t4, t5, t6, t7 = st.columns(7)
+            t1.metric("IR (1,50%)", f"R$ {soma_ir:,.2f}")
+            t2.metric("CSLL (1,00%)", f"R$ {soma_csll:,.2f}")
+            t3.metric("PIS (0,65%)", f"R$ {soma_pis:,.2f}")
+            t4.metric("COFINS (3,00%)", f"R$ {soma_cofins:,.2f}")
+            t5.metric("CBS (10,45%)", f"R$ {soma_cbs:,.2f}")
+            t6.metric("INSS (11,00%)", f"R$ {soma_inss:,.2f}")
+            t7.metric("ISS (5,00%)", f"R$ {soma_iss:,.2f}")
+
+            st.divider()
+            st.markdown("### Detalhamento Nota a Nota")
+
+            df_tabela_imp = pd.DataFrame({
+                "Número NF": df_calc["Número NF"],
+                "Emissão": df_calc["Data Emissão"],
+                "Cliente": df_calc["Cliente"],
+                "Valor Base (R$)": df_calc["Base Cálculo (R$)"].map("{:.2f}".format),
+                "IR (R$)": df_calc["IR (R$)"].map("{:.2f}".format),
+                "CSLL (R$)": df_calc["CSLL (R$)"].map("{:.2f}".format),
+                "PIS (R$)": df_calc["PIS (R$)"].map("{:.2f}".format),
+                "COFINS (R$)": df_calc["COFINS (R$)"].map("{:.2f}".format),
+                "CBS 2027+ (R$)": df_calc["CBS (R$)"].map("{:.2f}".format),
+                "INSS (R$)": df_calc["INSS (R$)"].map("{:.2f}".format),
+                "ISS (R$)": df_calc["ISS (R$)"].map("{:.2f}".format),
+                "Total Impostos (R$)": df_calc["Total Impostos (R$)"].map(
+                    "{:.2f}".format
+                ),
+                "Saldo Líquido (R$)": df_calc["Saldo Após Impostos (R$)"].map(
+                    "{:.2f}".format
+                ),
+            })
+
+            st.dataframe(df_tabela_imp, use_container_width=True, hide_index=True)
+
+            csv_impostos = df_tabela_imp.to_csv(index=False, sep=";").encode(
+                "utf-8-sig"
+            )
+            st.download_button(
+                label="Exportar Relatório de Impostos (CSV / Excel)",
+                data=csv_impostos,
+                file_name=f"impostos_{ano_imp_sel}_{mes_imp_sel[:2]}.csv".replace(
+                    " ", "_"
+                ),
+                mime="text/csv",
+            )
+
+
+# ==========================================
+# ABA 5: EDITAR OU EXCLUIR REGISTROS
 # ==========================================
 with aba_edicao:
     df_notas = carregar_notas()
