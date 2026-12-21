@@ -727,7 +727,7 @@ with aba_clientes:
             except ValueError:
                 raio_atual_int = 250
 
-chave_ed_end = f"ed_cep_end_{id_cli_edit}"
+            chave_ed_end = f"ed_cep_end_{id_cli_edit}"
             chave_ed_lat = f"ed_cep_lat_{id_cli_edit}"
             chave_ed_lon = f"ed_cep_lon_{id_cli_edit}"
 
