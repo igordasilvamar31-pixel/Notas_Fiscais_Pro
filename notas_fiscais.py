@@ -72,59 +72,94 @@ def extrair_coordenadas_texto(texto_coord):
     return None, None
 
 def buscar_dados_por_cep(cep_digitado):
-    """Consulta endereço (base Correios) e coordenadas GPS exatas via BrasilAPI v2 / AwesomeAPI."""
+    """Consulta endereço oficial via BrasilAPI v2 e geocodifica a rua exata via Photon/Nominatim."""
     cep_limpo = "".join(filter(str.isdigit, str(cep_digitado)))
     if len(cep_limpo) != 8:
         return None, "O CEP deve conter 8 dígitos."
 
+    rua, bairro, cidade, uf = "", "", "", ""
     endereco_formatado = ""
-    lat_encontrada = ""
-    lon_encontrada = ""
 
-    # 1. Consulta BrasilAPI CEP v2 (base oficial Correios + geolocalização)
+    # 1. Consulta endereço oficial (BrasilAPI v2 -> fallback ViaCEP)
     try:
-        url_brasilapi = "https://brasilapi.com.br" + "/api/cep/v2/" + cep_limpo
-        resp_b = requests.get(url_brasilapi, timeout=10)
+        url_b = "https://brasilapi.com.br" + "/api/cep/v2/" + cep_limpo
+        resp_b = requests.get(url_b, timeout=10)
         if resp_b.status_code == 200:
             dados_b = resp_b.json()
             rua = str(dados_b.get("street") or "").strip()
             bairro = str(dados_b.get("neighborhood") or "").strip()
             cidade = str(dados_b.get("city") or "").strip()
             uf = str(dados_b.get("state") or "").strip()
-
-            partes = [p for p in [rua, bairro, f"{cidade}-{uf}" if cidade else ""] if p]
-            endereco_formatado = ", ".join(partes) + f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
-
-            coords = (dados_b.get("location") or {}).get("coordinates") or {}
-            if coords.get("latitude") and coords.get("longitude"):
-                lat_encontrada = f"{float(coords['latitude']):.6f}"
-                lon_encontrada = f"{float(coords['longitude']):.6f}"
     except Exception:
         pass
 
-    # 2. Fallback AwesomeAPI CEP (caso BrasilAPI não retorne coordenadas para esse CEP)
-    if not lat_encontrada or not lon_encontrada:
+    if not cidade:
         try:
-            url_awesome = "https://awesomeapi.com.br" + "/json/" + cep_limpo
-            resp_a = requests.get(url_awesome, timeout=10)
-            if resp_a.status_code == 200:
-                dados_a = resp_a.json()
-                if not endereco_formatado:
-                    rua = str(dados_a.get("address") or "").strip()
-                    bairro = str(dados_a.get("district") or "").strip()
-                    cidade = str(dados_a.get("city") or "").strip()
-                    uf = str(dados_a.get("state") or "").strip()
-                    partes = [p for p in [rua, bairro, f"{cidade}-{uf}" if cidade else ""] if p]
-                    endereco_formatado = ", ".join(partes) + f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
-
-                if dados_a.get("lat") and dados_a.get("lng"):
-                    lat_encontrada = f"{float(dados_a['lat']):.6f}"
-                    lon_encontrada = f"{float(dados_a['lng']):.6f}"
+            url_v = "https://viacep.com.br" + "/ws/" + cep_limpo + "/json/"
+            resp_v = requests.get(url_v, timeout=10)
+            dados_v = resp_v.json()
+            if not dados_v.get("erro"):
+                rua = str(dados_v.get("logradouro") or "").strip()
+                bairro = str(dados_v.get("bairro") or "").strip()
+                cidade = str(dados_v.get("localidade") or "").strip()
+                uf = str(dados_v.get("uf") or "").strip()
         except Exception:
             pass
 
-    if not endereco_formatado:
+    if not cidade:
         return None, "CEP não encontrado."
+
+    partes = [p for p in [rua, bairro, f"{cidade}-{uf}"] if p]
+    endereco_formatado = ", ".join(partes) + f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
+
+    # 2. Geocodifica pela RUA exata (evitando centro genérico da cidade)
+    lat_encontrada = ""
+    lon_encontrada = ""
+    headers = {"User-Agent": "ControleNotasFiscaisManaus/2.0"}
+
+    consultas = []
+    if rua and bairro:
+        consultas.append(f"{rua}, {bairro}, {cidade}, {uf}, Brasil")
+    if rua:
+        consultas.append(f"{rua}, {cidade}, {uf}, Brasil")
+    if bairro:
+        consultas.append(f"{bairro}, {cidade}, {uf}, Brasil")
+
+    # Tenta primeiro o Nominatim (OpenStreetMap) com rua + bairro
+    url_nom = "https://nominatim." + "openstreetmap.org" + "/search"
+    for q in consultas:
+        try:
+            r_nom = requests.get(
+                url_nom,
+                params={"q": q, "format": "json", "limit": 1, "countrycodes": "br"},
+                headers=headers,
+                timeout=10,
+            )
+            lista_nom = r_nom.json()
+            if lista_nom:
+                lat_encontrada = f"{float(lista_nom[0]['lat']):.6f}"
+                lon_encontrada = f"{float(lista_nom[0]['lon']):.6f}"
+                break
+        except Exception:
+            continue
+
+    # Fallback: Photon (Komoot/OSM) caso o Nominatim não responda
+    if not lat_encontrada and consultas:
+        try:
+            url_photon = "https://photon." + "komoot.io" + "/api/"
+            r_ph = requests.get(
+                url_photon,
+                params={"q": consultas[0], "limit": 1},
+                headers=headers,
+                timeout=10,
+            )
+            feats = (r_ph.json() or {}).get("features") or []
+            if feats:
+                coords_ph = feats[0]["geometry"]["coordinates"]
+                lon_encontrada = f"{float(coords_ph[0]):.6f}"
+                lat_encontrada = f"{float(coords_ph[1]):.6f}"
+        except Exception:
+            pass
 
     return {
         "endereco": endereco_formatado,
