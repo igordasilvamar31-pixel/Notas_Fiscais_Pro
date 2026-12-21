@@ -1,5 +1,6 @@
 import base64
 from datetime import date, datetime, timedelta
+import re
 import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
@@ -33,6 +34,9 @@ COLUNAS_CLIENTES = [
     "Nome Cliente",
     "CPF/CNPJ",
     "Contato / Observação",
+    "Latitude",
+    "Longitude",
+    "Raio Permitido (m)",
 ]
 
 NOMES_MESES = {
@@ -49,6 +53,23 @@ NOMES_MESES = {
     11: "11 - Novembro",
     12: "12 - Dezembro",
 }
+
+
+def extrair_coordenadas_texto(texto_coord):
+    """Extrai (latitude, longitude) de texto como '-3.0354, -60.0189' ou link do Google Maps."""
+    if not texto_coord or not str(texto_coord).strip():
+        return None, None
+    s = str(texto_coord).strip()
+    padrao_url = re.search(r"@(-?\d+\.\d+),(-?\d+\.\d+)", s)
+    if padrao_url:
+        return padrao_url.group(1), padrao_url.group(2)
+    padrao_q = re.search(r"[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)", s)
+    if padrao_q:
+        return padrao_q.group(1), padrao_q.group(2)
+    padrao_par = re.search(r"(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)", s)
+    if padrao_par:
+        return padrao_par.group(1), padrao_par.group(2)
+    return None, None
 
 
 # ==========================================
@@ -106,7 +127,7 @@ def conectar_planilha():
     cliente = gspread.authorize(creds)
     planilha = cliente.open_by_key(ID_PLANILHA)
 
-    # 1. Aba principal de Notas Fiscais (migra colunas antigas automaticamente)
+    # 1. Aba principal de Notas Fiscais
     aba_notas = planilha.sheet1
     primeira_linha_notas = aba_notas.row_values(1)
     if not primeira_linha_notas:
@@ -145,11 +166,11 @@ def conectar_planilha():
         else:
             aba_notas.update(values=[COLUNAS_NOTAS], range_name="A1")
 
-    # 2. Aba de Cadastro de Clientes
+    # 2. Aba de Cadastro de Clientes (migra automaticamente para incluir Latitude, Longitude e Raio)
     try:
         aba_clientes = planilha.worksheet("Clientes")
     except gspread.exceptions.WorksheetNotFound:
-        aba_clientes = planilha.add_worksheet(title="Clientes", rows=500, cols=10)
+        aba_clientes = planilha.add_worksheet(title="Clientes", rows=500, cols=12)
         aba_clientes.update(values=[COLUNAS_CLIENTES], range_name="A1")
 
     primeira_linha_cli = aba_clientes.row_values(1)
@@ -169,6 +190,17 @@ def conectar_planilha():
                     if len("".join(filter(str.isdigit, str(x)))) == 11
                     else "Pessoa Jurídica"
                 )
+            if "Latitude" not in df_cli_antigo.columns:
+                df_cli_antigo["Latitude"] = ""
+            if "Longitude" not in df_cli_antigo.columns:
+                df_cli_antigo["Longitude"] = ""
+            if "Raio Permitido (m)" not in df_cli_antigo.columns:
+                df_cli_antigo["Raio Permitido (m)"] = "250"
+            else:
+                df_cli_antigo["Raio Permitido (m)"] = df_cli_antigo[
+                    "Raio Permitido (m)"
+                ].replace("", "250")
+
             for col in COLUNAS_CLIENTES:
                 if col not in df_cli_antigo.columns:
                     df_cli_antigo[col] = ""
@@ -227,6 +259,7 @@ def carregar_clientes():
     for col in COLUNAS_CLIENTES:
         if col not in df.columns:
             df[col] = ""
+    df["Raio Permitido (m)"] = df["Raio Permitido (m)"].replace("", "250")
     return df[COLUNAS_CLIENTES]
 
 
@@ -296,7 +329,6 @@ def calcular_situacao_visual(row):
 
 
 def preparar_dataframe_com_competencia(df):
-    """Adiciona colunas auxiliares de Ano, Mês, Situação, Valor Bruto e Valor Líquido."""
     df_proc = df.copy()
     df_proc["Data_Emissao_dt"] = pd.to_datetime(
         df_proc["Data Emissão"], format="%d/%m/%Y", errors="coerce"
@@ -318,14 +350,6 @@ def preparar_dataframe_com_competencia(df):
         .astype(float)
     )
     return df_proc
-
-
-def formatar_moeda_br(valor):
-    return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-
-def formatar_copia_br(valor):
-    return f"{valor:.2f}".replace(".", ",")
 
 
 # ==========================================
@@ -350,25 +374,43 @@ aba_clientes, aba_cadastro, aba_consulta, aba_impostos, aba_edicao = st.tabs([
 ])
 
 # ==========================================
-# ABA 1: CADASTRO, EDIÇÃO E EXCLUSÃO DE CLIENTES
+# ABA 1: CADASTRO, EDIÇÃO E EXCLUSÃO DE CLIENTES (COM GPS)
 # ==========================================
 with aba_clientes:
-    st.subheader("Cadastrar Novo Cliente")
+    st.subheader("Cadastrar Novo Cliente / Local de Serviço")
+    st.caption(
+        "Cadastre também a **Base / Escritório** nesta aba com as coordenadas GPS para habilitar o registro de ponto da equipe."
+    )
     df_clientes = carregar_clientes()
 
     tipo_pessoa = st.radio(
-        "Tipo de Cliente:",
-        options=["Pessoa Jurídica (CNPJ)", "Pessoa Física (CPF)"],
+        "Tipo de Cadastro:",
+        options=["Pessoa Jurídica (CNPJ)", "Pessoa Física (CPF)", "Base / Escritório Interno"],
         horizontal=True,
         key="rad_novo_cli",
     )
 
     eh_pf = tipo_pessoa == "Pessoa Física (CPF)"
-    label_nome = "Nome Completo *" if eh_pf else "Razão Social *"
-    placeholder_nome = "Ex: João da Silva" if eh_pf else "Ex: Empresa Exemplo Ltda"
-    label_doc = "CPF *" if eh_pf else "CNPJ *"
-    placeholder_doc = "000.000.000-00" if eh_pf else "00.000.000/0001-00"
-    tipo_salvar = "Pessoa Física" if eh_pf else "Pessoa Jurídica"
+    eh_base = tipo_pessoa == "Base / Escritório Interno"
+
+    if eh_base:
+        label_nome = "Nome do Local *"
+        placeholder_nome = "Ex: Base / Escritório"
+        label_doc = "CNPJ (Opcional)"
+        placeholder_doc = "00.000.000/0001-00"
+        tipo_salvar = "Base / Escritório"
+    elif eh_pf:
+        label_nome = "Nome Completo *"
+        placeholder_nome = "Ex: João da Silva"
+        label_doc = "CPF *"
+        placeholder_doc = "000.000.000-00"
+        tipo_salvar = "Pessoa Física"
+    else:
+        label_nome = "Razão Social / Nome da Indústria *"
+        placeholder_nome = "Ex: Astemo - Av. Torquato Tapajós"
+        label_doc = "CNPJ *"
+        placeholder_doc = "00.000.000/0001-00"
+        tipo_salvar = "Pessoa Jurídica"
 
     with st.form("form_cadastro_cliente", clear_on_submit=True):
         col_c1, col_c2 = st.columns(2)
@@ -378,16 +420,39 @@ with aba_clientes:
                 placeholder=placeholder_nome,
             )
             novo_contato_cliente = st.text_input(
-                "Contato / E-mail / Observação (Opcional)",
-                placeholder="Ex: cliente@email.com.br ou (92) 99999-9999",
+                "Contato / E-mail / Endereço (Opcional)",
+                placeholder="Ex: Av. Torquato Tapajós, Manaus-AM",
             )
         with col_c2:
             novo_doc_cliente = st.text_input(
                 label_doc, placeholder=placeholder_doc
             )
+            novo_raio = st.number_input(
+                "Raio Permitido para Ponto GPS (metros) *",
+                min_value=50,
+                max_value=2000,
+                value=250,
+                step=50,
+            )
+
+        st.markdown("**Localização GPS do Cliente / Local (Obrigatória para Controle de Ponto)**")
+        cg1, cg2, cg3 = st.columns([2, 1, 1])
+        with cg1:
+            colar_maps = st.text_input(
+                "Colar Coordenadas ou Link do Google Maps (Atalho)",
+                placeholder="Ex: -3.035412, -60.018945",
+            )
+        with cg2:
+            nova_lat = st.text_input(
+                "Latitude *", placeholder="Ex: -3.035412"
+            )
+        with cg3:
+            nova_lon = st.text_input(
+                "Longitude *", placeholder="Ex: -60.018945"
+            )
 
         btn_salvar_cliente = st.form_submit_button(
-            "Salvar Cliente", type="primary"
+            "Salvar Cliente / Local", type="primary"
         )
 
         if btn_salvar_cliente:
@@ -395,31 +460,57 @@ with aba_clientes:
             doc_limpo = novo_doc_cliente.strip()
             doc_numeros = "".join(filter(str.isdigit, doc_limpo))
 
-            if not nome_limpo or not doc_limpo:
-                st.error(
-                    f"Preencha o {label_nome.replace(' *', '')} e o {label_doc.replace(' *', '')}."
-                )
+            lat_final = nova_lat.strip().replace(",", ".")
+            lon_final = nova_lon.strip().replace(",", ".")
+            if colar_maps.strip():
+                lat_ext, lon_ext = extrair_coordenadas_texto(colar_maps)
+                if lat_ext and lon_ext:
+                    lat_final = lat_ext
+                    lon_final = lon_ext
+
+            coord_valida = False
+            try:
+                if lat_final and lon_final:
+                    lat_f = float(lat_final)
+                    lon_f = float(lon_final)
+                    if -90 <= lat_f <= 90 and -180 <= lon_f <= 180:
+                        coord_valida = True
+                        lat_final = f"{lat_f:.6f}"
+                        lon_final = f"{lon_f:.6f}"
+            except ValueError:
+                coord_valida = False
+
+            if not nome_limpo:
+                st.error(f"Preencha o campo {label_nome.replace(' *', '')}.")
+            elif not eh_base and not doc_limpo:
+                st.error(f"Preencha o {label_doc.replace(' *', '')}.")
             elif eh_pf and len(doc_numeros) != 11:
                 st.error("O CPF deve conter exatamente 11 dígitos.")
-            elif not eh_pf and len(doc_numeros) != 14:
+            elif not eh_pf and not eh_base and len(doc_numeros) != 14:
                 st.error("O CNPJ deve conter exatamente 14 dígitos.")
+            elif not coord_valida:
+                st.error(
+                    "Informe coordenadas GPS válidas (Latitude e Longitude, ex.: -3.035412 e -60.018945)."
+                )
             else:
                 nomes_existentes = (
                     df_clientes["Nome Cliente"].str.strip().str.lower().tolist()
                 )
-                docs_existentes = (
-                    df_clientes["CPF/CNPJ"]
+                docs_existentes = [
+                    d
+                    for d in df_clientes["CPF/CNPJ"]
                     .str.replace(r"\D", "", regex=True)
                     .tolist()
-                )
+                    if d
+                ]
 
                 if nome_limpo.lower() in nomes_existentes:
                     st.warning(
-                        f"O cliente '{nome_limpo}' já está cadastrado na base."
+                        f"O cliente/local '{nome_limpo}' já está cadastrado na base."
                     )
-                elif doc_numeros in docs_existentes:
+                elif doc_numeros and doc_numeros in docs_existentes:
                     st.warning(
-                        f"Já existe um cliente cadastrado com o documento '{doc_limpo}'."
+                        f"Já existe um cadastro com o documento '{doc_limpo}'."
                     )
                 else:
                     try:
@@ -431,25 +522,35 @@ with aba_clientes:
                             nome_limpo,
                             doc_limpo,
                             novo_contato_cliente.strip(),
+                            lat_final,
+                            lon_final,
+                            str(int(novo_raio)),
                         ]
                         aba_cli_sheet.append_row(
                             nova_linha_cli, value_input_option="USER_ENTERED"
                         )
                         st.success(
-                            f"Cliente '{nome_limpo}' ({tipo_salvar}) cadastrado com sucesso!"
+                            f"'{nome_limpo}' cadastrado com GPS ({lat_final}, {lon_final}) e raio de {int(novo_raio)} m!"
                         )
                         st.rerun()
                     except Exception as e:
                         st.error(f"Erro ao cadastrar cliente: {e}")
 
     st.divider()
-    st.subheader("Clientes Cadastrados")
+    st.subheader("Clientes e Locais Cadastrados")
 
     if df_clientes.empty:
-        st.info(
-            "Nenhum cliente cadastrado ainda. Cadastre o primeiro cliente acima para liberar o lançamento de notas."
-        )
+        st.info("Nenhum cliente cadastrado ainda.")
     else:
+        sem_gps = df_clientes[
+            (df_clientes["Latitude"].str.strip() == "")
+            | (df_clientes["Longitude"].str.strip() == "")
+        ]
+        if not sem_gps.empty:
+            st.warning(
+                f"Atenção: {len(sem_gps)} cliente(s) cadastrado(s) ainda estão sem coordenadas GPS ({', '.join(sem_gps['Nome Cliente'].tolist())}). Edite abaixo para liberar o registro de ponto nesses locais."
+            )
+
         busca_cli = st.text_input("Buscar cliente por nome ou CPF/CNPJ:")
         if busca_cli:
             mask_cli = df_clientes.apply(
@@ -460,18 +561,29 @@ with aba_clientes:
             df_cli_exibir = df_clientes
 
         st.dataframe(
-            df_cli_exibir[["Tipo", "Nome Cliente", "CPF/CNPJ", "Contato / Observação"]],
+            df_cli_exibir[
+                [
+                    "Tipo",
+                    "Nome Cliente",
+                    "CPF/CNPJ",
+                    "Latitude",
+                    "Longitude",
+                    "Raio Permitido (m)",
+                    "Contato / Observação",
+                ]
+            ],
             use_container_width=True,
             hide_index=True,
         )
 
-        with st.expander("Editar Dados de um Cliente Cadastrado", expanded=False):
+        # --- EDITAR CLIENTE CADASTRADO ---
+        with st.expander("Editar Dados e Coordenadas GPS de um Cliente", expanded=False):
             opcoes_cli_edit = {
-                f"{r['Nome Cliente']} ({r['CPF/CNPJ']})": r["ID Cliente"]
+                f"{r['Nome Cliente']} ({r['CPF/CNPJ'] or r['Tipo']})": r["ID Cliente"]
                 for _, r in df_clientes.sort_values(by="Nome Cliente").iterrows()
             }
             cli_edit_sel = st.selectbox(
-                "Selecione o cliente para editar:",
+                "Selecione o cliente/local para editar:",
                 list(opcoes_cli_edit.keys()),
                 key="sel_cli_editar",
             )
@@ -479,18 +591,45 @@ with aba_clientes:
             idx_cli = df_clientes[df_clientes["ID Cliente"] == id_cli_edit].index[0]
             reg_cli = df_clientes.loc[idx_cli]
 
-            idx_tipo_atual = 1 if reg_cli["Tipo"] == "Pessoa Física" else 0
+            opcoes_tipo_edit = [
+                "Pessoa Jurídica (CNPJ)",
+                "Pessoa Física (CPF)",
+                "Base / Escritório Interno",
+            ]
+            if reg_cli["Tipo"] == "Pessoa Física":
+                idx_tipo_atual = 1
+            elif reg_cli["Tipo"] == "Base / Escritório":
+                idx_tipo_atual = 2
+            else:
+                idx_tipo_atual = 0
+
             edit_tipo_radio = st.radio(
-                "Tipo de Pessoa:",
-                options=["Pessoa Jurídica (CNPJ)", "Pessoa Física (CPF)"],
+                "Tipo de Cadastro:",
+                options=opcoes_tipo_edit,
                 index=idx_tipo_atual,
                 horizontal=True,
                 key=f"rad_edit_cli_{id_cli_edit}",
             )
             edit_eh_pf = edit_tipo_radio == "Pessoa Física (CPF)"
-            edit_label_nome = "Nome Completo *" if edit_eh_pf else "Razão Social *"
-            edit_label_doc = "CPF *" if edit_eh_pf else "CNPJ *"
-            edit_tipo_final = "Pessoa Física" if edit_eh_pf else "Pessoa Jurídica"
+            edit_eh_base = edit_tipo_radio == "Base / Escritório Interno"
+
+            if edit_eh_base:
+                edit_label_nome = "Nome do Local *"
+                edit_label_doc = "CNPJ (Opcional)"
+                edit_tipo_final = "Base / Escritório"
+            elif edit_eh_pf:
+                edit_label_nome = "Nome Completo *"
+                edit_label_doc = "CPF *"
+                edit_tipo_final = "Pessoa Física"
+            else:
+                edit_label_nome = "Razão Social / Nome da Indústria *"
+                edit_label_doc = "CNPJ *"
+                edit_tipo_final = "Pessoa Jurídica"
+
+            try:
+                raio_atual_int = int(float(reg_cli.get("Raio Permitido (m)", "250") or "250"))
+            except ValueError:
+                raio_atual_int = 250
 
             with st.form(f"form_editar_cliente_{id_cli_edit}"):
                 ec1, ec2 = st.columns(2)
@@ -499,12 +638,34 @@ with aba_clientes:
                         edit_label_nome, value=reg_cli["Nome Cliente"]
                     )
                     edit_cli_contato = st.text_input(
-                        "Contato / E-mail / Observação",
+                        "Contato / E-mail / Endereço",
                         value=reg_cli["Contato / Observação"],
                     )
                 with ec2:
                     edit_cli_doc = st.text_input(
                         edit_label_doc, value=reg_cli["CPF/CNPJ"]
+                    )
+                    edit_cli_raio = st.number_input(
+                        "Raio Permitido para Ponto GPS (metros) *",
+                        min_value=50,
+                        max_value=2000,
+                        value=raio_atual_int,
+                        step=50,
+                    )
+
+                eg1, eg2, eg3 = st.columns([2, 1, 1])
+                with eg1:
+                    edit_colar_maps = st.text_input(
+                        "Colar Coordenadas ou Link do Google Maps (Atalho)",
+                        placeholder="Ex: -3.035412, -60.018945",
+                    )
+                with eg2:
+                    edit_cli_lat = st.text_input(
+                        "Latitude *", value=str(reg_cli.get("Latitude", ""))
+                    )
+                with eg3:
+                    edit_cli_lon = st.text_input(
+                        "Longitude *", value=str(reg_cli.get("Longitude", ""))
                     )
 
                 atualizar_notas_cli = st.checkbox(
@@ -521,12 +682,36 @@ with aba_clientes:
                     doc_novo_limpo = edit_cli_doc.strip()
                     doc_novo_nums = "".join(filter(str.isdigit, doc_novo_limpo))
 
-                    if not nome_novo_limpo or not doc_novo_limpo:
-                        st.error("Preencha o Nome/Razão Social e o CPF/CNPJ.")
+                    lat_ed = edit_cli_lat.strip().replace(",", ".")
+                    lon_ed = edit_cli_lon.strip().replace(",", ".")
+                    if edit_colar_maps.strip():
+                        lat_ext, lon_ext = extrair_coordenadas_texto(edit_colar_maps)
+                        if lat_ext and lon_ext:
+                            lat_ed = lat_ext
+                            lon_ed = lon_ext
+
+                    coord_ed_ok = False
+                    try:
+                        if lat_ed and lon_ed:
+                            lf = float(lat_ed)
+                            lof = float(lon_ed)
+                            if -90 <= lf <= 90 and -180 <= lof <= 180:
+                                coord_ed_ok = True
+                                lat_ed = f"{lf:.6f}"
+                                lon_ed = f"{lof:.6f}"
+                    except ValueError:
+                        coord_ed_ok = False
+
+                    if not nome_novo_limpo:
+                        st.error("Preencha o Nome/Razão Social.")
+                    elif not edit_eh_base and not doc_novo_limpo:
+                        st.error("Preencha o CPF/CNPJ.")
                     elif edit_eh_pf and len(doc_novo_nums) != 11:
                         st.error("O CPF deve conter exatamente 11 dígitos.")
-                    elif not edit_eh_pf and len(doc_novo_nums) != 14:
+                    elif not edit_eh_pf and not edit_eh_base and len(doc_novo_nums) != 14:
                         st.error("O CNPJ deve conter exatamente 14 dígitos.")
+                    elif not coord_ed_ok:
+                        st.error("Informe coordenadas GPS válidas (Latitude e Longitude).")
                     else:
                         outros_clientes = df_clientes[
                             df_clientes["ID Cliente"] != id_cli_edit
@@ -537,30 +722,35 @@ with aba_clientes:
                             .str.lower()
                             .tolist()
                         )
-                        docs_outros = (
-                            outros_clientes["CPF/CNPJ"]
+                        docs_outros = [
+                            d
+                            for d in outros_clientes["CPF/CNPJ"]
                             .str.replace(r"\D", "", regex=True)
                             .tolist()
-                        )
+                            if d
+                        ]
 
                         if nome_novo_limpo.lower() in nomes_outros:
                             st.warning(
-                                f"Já existe outro cliente com o nome '{nome_novo_limpo}'."
+                                f"Já existe outro cadastro com o nome '{nome_novo_limpo}'."
                             )
-                        elif doc_novo_nums in docs_outros:
+                        elif doc_novo_nums and doc_novo_nums in docs_outros:
                             st.warning(
-                                f"Já existe outro cliente com o documento '{doc_novo_limpo}'."
+                                f"Já existe outro cadastro com o documento '{doc_novo_limpo}'."
                             )
                         else:
                             try:
                                 nome_antigo = reg_cli["Nome Cliente"]
                                 df_clientes.loc[idx_cli, "Tipo"] = edit_tipo_final
-                                df_clientes.loc[idx_cli, "Nome Cliente"] = (
-                                    nome_novo_limpo
-                                )
+                                df_clientes.loc[idx_cli, "Nome Cliente"] = nome_novo_limpo
                                 df_clientes.loc[idx_cli, "CPF/CNPJ"] = doc_novo_limpo
                                 df_clientes.loc[idx_cli, "Contato / Observação"] = (
                                     edit_cli_contato.strip()
+                                )
+                                df_clientes.loc[idx_cli, "Latitude"] = lat_ed
+                                df_clientes.loc[idx_cli, "Longitude"] = lon_ed
+                                df_clientes.loc[idx_cli, "Raio Permitido (m)"] = str(
+                                    int(edit_cli_raio)
                                 )
                                 salvar_clientes_completos(df_clientes)
 
@@ -579,14 +769,15 @@ with aba_clientes:
                                             ] = doc_novo_limpo
                                             salvar_notas_completas(df_notas_sync)
 
-                                st.success("Dados do cliente atualizados com sucesso!")
+                                st.success("Dados e coordenadas atualizados com sucesso!")
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Erro ao atualizar cliente: {e}")
 
+        # --- EXCLUIR CLIENTE ---
         with st.expander("Excluir um Cliente Cadastrado", expanded=False):
             opcoes_cli_del = {
-                f"{r['Nome Cliente']} ({r['CPF/CNPJ']})": r["ID Cliente"]
+                f"{r['Nome Cliente']} ({r['CPF/CNPJ'] or r['Tipo']})": r["ID Cliente"]
                 for _, r in df_clientes.sort_values(by="Nome Cliente").iterrows()
             }
             cli_del_sel = st.selectbox(
@@ -709,7 +900,7 @@ with aba_cadastro:
 
             servico = st.text_input(
                 "Descrição do Serviço Prestado",
-                placeholder="Ex: Manutenção Elétrica",
+                placeholder="Ex: Manutenção Elétrica / Inspeção SPDA",
             )
 
             btn_salvar = st.form_submit_button(
@@ -774,7 +965,7 @@ with aba_cadastro:
 # ABA 3: NOTAS POR MÊS/ANO E STATUS
 # ==========================================
 with aba_consulta:
-    st.subheader("Consulta de Notas Emitidas por Competência e Situação")
+    st.subheader("Consulta de Notas Fiscais por Competência e Situação")
     df_notas = carregar_notas()
 
     if df_notas.empty:
@@ -782,264 +973,226 @@ with aba_consulta:
     else:
         df_proc = preparar_dataframe_com_competencia(df_notas)
 
-        anos_disponiveis = sorted(
-            [a for a in df_proc["Ano"].unique() if a > 0], reverse=True
-        )
-        opcoes_ano = ["Todos"] + [str(a) for a in anos_disponiveis]
-        opcoes_mes = ["Todos"] + list(NOMES_MESES.values())
-        opcoes_sit = [
-            "Todas",
-            "✅ Pago",
-            "🟡 Em aberto",
-            "🟡 Vence Hoje",
-            "🔴 Vencidas",
-            "❌ Cancelado",
-        ]
-
         f1, f2, f3, f4 = st.columns(4)
-        with f1:
-            filtro_ano = st.selectbox("Ano de Emissão:", opcoes_ano, key="cons_ano")
-        with f2:
-            filtro_mes = st.selectbox("Mês de Emissão:", opcoes_mes, key="cons_mes")
-        with f3:
-            filtro_sit = st.selectbox("Situação:", opcoes_sit, key="cons_sit")
-        with f4:
-            filtro_busca = st.text_input(
-                "Buscar (NF, Cliente, Pedido):", key="cons_busca"
-            )
+        anos_disp = sorted([a for a in df_proc["Ano"].unique() if a > 0], reverse=True)
+        opcoes_ano = ["Todos"] + [str(a) for a in anos_disp]
+        ano_sel = f1.selectbox("Ano:", opcoes_ano, key="cons_ano")
+        mes_sel = f2.selectbox(
+            "Mês:", ["Todos"] + list(NOMES_MESES.values()), key="cons_mes"
+        )
+        status_sel = f3.selectbox(
+            "Status Pagamento:",
+            ["Todos", "Em aberto", "Pago", "Cancelado"],
+            key="cons_status",
+        )
+        busca_texto = f4.text_input("Buscar (Cliente, NF, Pedido):")
 
-        df_filtrado = df_proc.copy()
-        if filtro_ano != "Todos":
-            df_filtrado = df_filtrado[df_filtrado["Ano"] == int(filtro_ano)]
-        if filtro_mes != "Todos":
-            df_filtrado = df_filtrado[df_filtrado["Mês"] == filtro_mes]
-        if filtro_sit != "Todas":
-            if filtro_sit == "🔴 Vencidas":
-                df_filtrado = df_filtrado[
-                    df_filtrado["Situação"].str.startswith("🔴 Vencido")
-                ]
-            else:
-                df_filtrado = df_filtrado[df_filtrado["Situação"] == filtro_sit]
-        if filtro_busca.strip():
-            termo = filtro_busca.strip().lower()
-            df_filtrado = df_filtrado[
-                df_filtrado.apply(lambda r: termo in str(r).lower(), axis=1)
+        df_filt = df_proc.copy()
+        if ano_sel != "Todos":
+            df_filt = df_filt[df_filt["Ano"] == int(ano_sel)]
+        if mes_sel != "Todos":
+            df_filt = df_filt[df_filt["Mês"] == mes_sel]
+        if status_sel != "Todos":
+            df_filt = df_filt[df_filt["Status Pagamento"] == status_sel]
+        if busca_texto.strip():
+            termo = busca_texto.strip().lower()
+            df_filt = df_filt[
+                df_filt.apply(lambda r: termo in str(r).lower(), axis=1)
             ]
 
-        notas_validas = df_filtrado[df_filtrado["Status Pagamento"] != "Cancelado"]
-        total_bruto_cons = notas_validas["Valor Bruto Num"].sum()
-        total_liq_cons = notas_validas["Valor Líquido Num"].sum()
-        total_pago_cons = notas_validas[
-            notas_validas["Status Pagamento"] == "Pago"
-        ]["Valor Líquido Num"].sum()
-        total_aberto_cons = notas_validas[
-            notas_validas["Status Pagamento"] == "Em aberto"
-        ]["Valor Líquido Num"].sum()
+        ativas = df_filt[df_filt["Status Pagamento"] != "Cancelado"]
+        tot_bruto = ativas["Valor Bruto Num"].sum()
+        tot_liq = ativas["Valor Líquido Num"].sum()
+        tot_pago = ativas[ativas["Status Pagamento"] == "Pago"][
+            "Valor Líquido Num"
+        ].sum()
+        tot_aberto = ativas[ativas["Status Pagamento"] == "Em aberto"][
+            "Valor Líquido Num"
+        ].sum()
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Total Bruto (Ativas)", formatar_moeda_br(total_bruto_cons))
-        m2.metric("Total Líquido (Ativas)", formatar_moeda_br(total_liq_cons))
-        m3.metric("Total Recebido (Pago)", formatar_moeda_br(total_pago_cons))
-        m4.metric("A Receber (Em aberto)", formatar_moeda_br(total_aberto_cons))
+        m1.metric("Qtd. Notas Ativas", len(ativas))
+        m2.metric("Total Bruto", f"R$ {tot_bruto:,.2f}")
+        m3.metric("Total Líquido Recebido", f"R$ {tot_pago:,.2f}")
+        m4.metric("Total Líquido Em Aberto", f"R$ {tot_aberto:,.2f}")
 
-        colunas_exibir = [
-            "Situação",
+        cols_exibir = [
             "Número NF",
             "Data Emissão",
             "Data Vencimento",
+            "Situação",
             "Data Pagamento",
             "Cliente",
-            "CPF/CNPJ",
             "Serviço",
             "Pedido de Compra",
             "Valor Bruto (R$)",
             "Valor Líquido (R$)",
-            "Lançado Por",
             "Link PDF",
         ]
-
         st.dataframe(
-            df_filtrado[colunas_exibir],
+            df_filt[cols_exibir],
             use_container_width=True,
             hide_index=True,
             column_config={
                 "Link PDF": st.column_config.LinkColumn(
-                    "Anexo PDF", display_text="Abrir PDF"
+                    "PDF", display_text="Abrir PDF"
                 )
             },
         )
 
+        csv_bytes = (
+            df_filt[cols_exibir].to_csv(index=False, sep=";").encode("utf-8-sig")
+        )
+        st.download_button(
+            "Exportar Consulta para Excel (CSV)",
+            data=csv_bytes,
+            file_name="notas_fiscais_filtradas.csv",
+            mime="text/csv",
+        )
+
 
 # ==========================================
-# ABA 4: CÁLCULO DE IMPOSTOS + CALCULADORA DA ANA
+# ABA 4: CÁLCULO DE IMPOSTOS (INCLUINDO CALCULADORA DA ANA)
 # ==========================================
 with aba_impostos:
-    # --- CALCULADORA RÁPIDA PARA A ANA PREENCHER NO PORTAL DO GOVERNO ---
-    st.subheader("🧮 Calculadora Rápida para Emissão de Nota (Portal do Governo)")
+    st.subheader("Calculadora Rápida para Emissão de Nota (Portal do Governo)")
     st.caption(
-        "Digite o valor bruto do serviço abaixo para obter os impostos exatos e copiar com 1 clique para o aplicativo/site do governo."
+        "Digite o valor bruto do serviço para obter os valores exatos de retenção e tributos com cópia em 1 clique."
     )
 
-    col_ana1, col_ana2, col_ana3 = st.columns([2, 1, 1])
-    with col_ana1:
-        valor_bruto_ana = st.number_input(
-            "Valor Bruto da Nota a Emitir (R$):",
+    col_val, col_ano, col_inss = st.columns([2, 1, 1])
+
+    with col_val:
+        valor_simulacao = st.number_input(
+            "Valor Bruto do Serviço (R$)",
             min_value=0.0,
             step=100.0,
             format="%.2f",
-            key="valor_calc_ana",
+            key="calc_rapida_ana",
         )
-    with col_ana2:
-        ano_ref_ana = st.selectbox(
-            "Ano de Referência:",
+
+    with col_ano:
+        ano_emissao_sim = st.selectbox(
+            "Ano de Referência",
             options=[2026, 2027],
             index=0,
             key="ano_calc_ana",
         )
-    with col_ana3:
+
+    with col_inss:
         st.write("")
         st.write("")
-        reter_inss_ana = st.checkbox(
+        reter_inss_sim = st.checkbox(
             "Reter INSS (11%)", value=False, key="inss_calc_ana"
         )
 
-    if valor_bruto_ana > 0:
-        iss_ana = round(valor_bruto_ana * 0.05, 2)
-        ir_ana = round(valor_bruto_ana * 0.015, 2)
-        csll_ana = round(valor_bruto_ana * 0.01, 2)
-        inss_ana = round(valor_bruto_ana * 0.11, 2) if reter_inss_ana else 0.0
+    if valor_simulacao > 0:
+        iss_s = valor_simulacao * 0.05
+        ir_s = valor_simulacao * 0.015
+        csll_s = valor_simulacao * 0.01
+        inss_s = valor_simulacao * 0.11 if reter_inss_sim else 0.0
 
-        if ano_ref_ana >= 2027:
-            pis_ana = 0.0
-            cofins_ana = 0.0
-            cbs_ana = round(valor_bruto_ana * 0.1045, 2)
+        if ano_emissao_sim >= 2027:
+            pis_s = 0.0
+            cofins_s = 0.0
+            cbs_s = valor_simulacao * 0.1045
         else:
-            pis_ana = round(valor_bruto_ana * 0.0065, 2)
-            cofins_ana = round(valor_bruto_ana * 0.03, 2)
-            cbs_ana = 0.0
+            pis_s = valor_simulacao * 0.0065
+            cofins_s = valor_simulacao * 0.03
+            cbs_s = 0.0
 
-        total_imp_ana = round(
-            iss_ana + ir_ana + csll_ana + inss_ana + pis_ana + cofins_ana + cbs_ana,
-            2,
-        )
-        liquido_ana = round(valor_bruto_ana - total_imp_ana, 2)
+        total_imp_s = iss_s + ir_s + csll_s + inss_s + pis_s + cofins_s + cbs_s
+        valor_liq_s = valor_simulacao - total_imp_s
 
-        st.markdown(
-            "#### 📋 Valores calculados (clique no ícone de copiar no canto direito de cada caixa):"
-        )
+        def fmt_br(v):
+            return f"{v:.2f}".replace(".", ",")
 
-        k1, k2, k3, k4 = st.columns(4)
-        with k1:
-            st.markdown("**ISS (5,00%)**")
-            st.code(formatar_copia_br(iss_ana), language=None)
-        with k2:
-            st.markdown("**IRRF (1,50%)**")
-            st.code(formatar_copia_br(ir_ana), language=None)
-        with k3:
-            st.markdown("**CSLL (1,00%)**")
-            st.code(formatar_copia_br(csll_ana), language=None)
-        with k4:
-            st.markdown("**INSS (11,00%)**")
-            st.code(formatar_copia_br(inss_ana), language=None)
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.markdown("**ISS (5%)**")
+            st.code(fmt_br(iss_s), language=None)
+        with c2:
+            st.markdown("**IRRF (1,5%)**")
+            st.code(fmt_br(ir_s), language=None)
+        with c3:
+            st.markdown("**CSLL (1%)**")
+            st.code(fmt_br(csll_s), language=None)
+        with c4:
+            st.markdown("**INSS (11%)**")
+            st.code(fmt_br(inss_s), language=None)
 
-        if ano_ref_ana >= 2027:
-            k5, k6, k7 = st.columns([1, 1, 2])
-            with k5:
+        if ano_emissao_sim >= 2027:
+            c5, c6, c7 = st.columns([1, 1, 2])
+            with c5:
                 st.markdown("**CBS 2027 (10,45%)**")
-                st.code(formatar_copia_br(cbs_ana), language=None)
-            with k6:
+                st.code(fmt_br(cbs_s), language=None)
+            with c6:
                 st.markdown("**Total Impostos**")
-                st.code(formatar_copia_br(total_imp_ana), language=None)
-            with k7:
-                st.metric("Valor Líquido da Nota", formatar_moeda_br(liquido_ana))
+                st.code(fmt_br(total_imp_s), language=None)
+            with c7:
+                st.metric(
+                    "Valor Líquido da Nota",
+                    f"R$ {valor_liq_s:,.2f}".replace(",", "X")
+                    .replace(".", ",")
+                    .replace("X", "."),
+                )
         else:
-            k5, k6, k7, k8 = st.columns(4)
-            with k5:
+            c5, c6, c7, c8 = st.columns(4)
+            with c5:
                 st.markdown("**PIS (0,65%)**")
-                st.code(formatar_copia_br(pis_ana), language=None)
-            with k6:
-                st.markdown("**COFINS (3,00%)**")
-                st.code(formatar_copia_br(cofins_ana), language=None)
-            with k7:
+                st.code(fmt_br(pis_s), language=None)
+            with c6:
+                st.markdown("**COFINS (3%)**")
+                st.code(fmt_br(cofins_s), language=None)
+            with c7:
                 st.markdown("**Total Impostos**")
-                st.code(formatar_copia_br(total_imp_ana), language=None)
-            with k8:
-                st.metric("Valor Líquido da Nota", formatar_moeda_br(liquido_ana))
+                st.code(fmt_br(total_imp_s), language=None)
+            with c8:
+                st.metric(
+                    "Valor Líquido",
+                    f"R$ {valor_liq_s:,.2f}".replace(",", "X")
+                    .replace(".", ",")
+                    .replace("X", "."),
+                )
 
     st.divider()
-
-    # --- APURAÇÃO MENSAL/ANUAL DAS NOTAS JÁ EMITIDAS ---
-    st.subheader("Apuração de Impostos sobre Notas Emitidas (por Competência)")
-    df_notas_imp = carregar_notas()
-
-    if df_notas_imp.empty:
-        st.info("Nenhuma nota fiscal lançada para apuração de impostos.")
+    st.subheader("Apuração de Impostos sobre Notas Emitidas no Período")
+    df_imp = carregar_notas()
+    if df_imp.empty:
+        st.info("Nenhuma nota cadastrada para apuração.")
     else:
-        df_imp_proc = preparar_dataframe_com_competencia(df_notas_imp)
-        df_imp_validas = df_imp_proc[
-            df_imp_proc["Status Pagamento"] != "Cancelado"
-        ].copy()
+        df_imp_p = preparar_dataframe_com_competencia(df_imp)
+        df_imp_p = df_imp_p[df_imp_p["Status Pagamento"] != "Cancelado"]
 
-        anos_imp = sorted(
-            [a for a in df_imp_validas["Ano"].unique() if a > 0], reverse=True
+        ci1, ci2 = st.columns(2)
+        anos_i = sorted([a for a in df_imp_p["Ano"].unique() if a > 0], reverse=True)
+        ano_i_sel = ci1.selectbox(
+            "Ano de Competência:",
+            ["Todos"] + [str(a) for a in anos_i],
+            key="imp_ano",
         )
-        if not anos_imp:
-            st.warning("Nenhuma nota com Data de Emissão válida encontrada.")
-        else:
-            ci1, ci2 = st.columns(2)
-            with ci1:
-                ano_imp_sel = st.selectbox(
-                    "Selecione o Ano:", anos_imp, key="imp_ano_sel"
-                )
-            with ci2:
-                meses_disp_imp = ["Todos os Meses"] + sorted(
-                    df_imp_validas[df_imp_validas["Ano"] == ano_imp_sel]["Mês"]
-                    .unique()
-                    .tolist()
-                )
-                mes_imp_sel = st.selectbox(
-                    "Selecione o Mês:", meses_disp_imp, key="imp_mes_sel"
-                )
+        mes_i_sel = ci2.selectbox(
+            "Mês de Competência:",
+            ["Todos"] + list(NOMES_MESES.values()),
+            key="imp_mes",
+        )
 
-            df_periodo_imp = df_imp_validas[df_imp_validas["Ano"] == ano_imp_sel]
-            if mes_imp_sel != "Todos os Meses":
-                df_periodo_imp = df_periodo_imp[
-                    df_periodo_imp["Mês"] == mes_imp_sel
-                ]
+        if ano_i_sel != "Todos":
+            df_imp_p = df_imp_p[df_imp_p["Ano"] == int(ano_i_sel)]
+        if mes_i_sel != "Todos":
+            df_imp_p = df_imp_p[df_imp_p["Mês"] == mes_i_sel]
 
-            faturamento_bruto = df_periodo_imp["Valor Bruto Num"].sum()
-            iss_total = faturamento_bruto * 0.05
-            ir_total = faturamento_bruto * 0.015
-            csll_total = faturamento_bruto * 0.01
+        base_bruta = df_imp_p["Valor Bruto Num"].sum()
+        retido_efetivo = base_bruta - df_imp_p["Valor Líquido Num"].sum()
 
-            if ano_imp_sel >= 2027:
-                pis_total = 0.0
-                cofins_total = 0.0
-                cbs_total = faturamento_bruto * 0.1045
-            else:
-                pis_total = faturamento_bruto * 0.0065
-                cofins_total = faturamento_bruto * 0.03
-                cbs_total = 0.0
-
-            total_tributos = (
-                iss_total + ir_total + csll_total + pis_total + cofins_total + cbs_total
-            )
-
-            r1, r2, r3, r4 = st.columns(4)
-            r1.metric("Faturamento Bruto", formatar_moeda_br(faturamento_bruto))
-            r2.metric("ISS (5,00%)", formatar_moeda_br(iss_total))
-            r3.metric("IRPJ (1,50%)", formatar_moeda_br(ir_total))
-            r4.metric("CSLL (1,00%)", formatar_moeda_br(csll_total))
-
-            if ano_imp_sel >= 2027:
-                r5, r6 = st.columns(2)
-                r5.metric("CBS 2027 (10,45%)", formatar_moeda_br(cbs_total))
-                r6.metric("Total Estimado Tributos", formatar_moeda_br(total_tributos))
-            else:
-                r5, r6, r7 = st.columns(3)
-                r5.metric("PIS (0,65%)", formatar_moeda_br(pis_total))
-                r6.metric("COFINS (3,00%)", formatar_moeda_br(cofins_total))
-                r7.metric("Total Estimado Tributos", formatar_moeda_br(total_tributos))
+        im1, im2, im3, im4 = st.columns(4)
+        im1.metric("Faturamento Bruto", f"R$ {base_bruta:,.2f}")
+        im2.metric("ISS Estimado (5%)", f"R$ {base_bruta * 0.05:,.2f}")
+        im3.metric(
+            "Federais (IR+CSLL+PIS+COFINS 6,15%)",
+            f"R$ {base_bruta * 0.0615:,.2f}",
+        )
+        im4.metric("Diferença Bruto - Líquido", f"R$ {retido_efetivo:,.2f}")
 
 
 # ==========================================
@@ -1047,174 +1200,115 @@ with aba_impostos:
 # ==========================================
 with aba_edicao:
     st.subheader("Editar ou Excluir Nota Fiscal")
-    df_notas_ed = carregar_notas()
+    df_ed = carregar_notas()
 
-    if df_notas_ed.empty:
-        st.info("Nenhuma nota fiscal cadastrada para editar ou excluir.")
+    if df_ed.empty:
+        st.info("Nenhuma nota fiscal cadastrada.")
     else:
-        opcoes_nf_ed = {
-            f"NF {r['Número NF']} - {r['Cliente']} (Emissão: {r['Data Emissão']} | Bruto: R$ {r['Valor Bruto (R$)']})": r[
+        opcoes_nf = {
+            f"NF {r['Número NF']} | {r['Data Emissão']} | {r['Cliente']} | R$ {r['Valor Líquido (R$)']} ({r['Status Pagamento']})": r[
                 "ID"
             ]
-            for _, r in df_notas_ed.iterrows()
+            for _, r in df_ed.iterrows()
         }
-
-        nf_selecionada_label = st.selectbox(
-            "Selecione a Nota Fiscal:",
-            options=list(opcoes_nf_ed.keys()),
-            key="sel_nf_editar",
+        nf_sel_label = st.selectbox(
+            "Selecione a Nota Fiscal:", options=list(opcoes_nf.keys())
         )
-        id_nf_sel = opcoes_nf_ed[nf_selecionada_label]
-        idx_nf = df_notas_ed[df_notas_ed["ID"] == id_nf_sel].index[0]
-        reg_nf = df_notas_ed.loc[idx_nf]
-
-        try:
-            dt_emissao_atual = datetime.strptime(
-                reg_nf["Data Emissão"], "%d/%m/%Y"
-            ).date()
-        except ValueError:
-            dt_emissao_atual = date.today()
-
-        try:
-            dt_venc_atual = datetime.strptime(
-                reg_nf["Data Vencimento"], "%d/%m/%Y"
-            ).date()
-        except ValueError:
-            dt_venc_atual = date.today()
-
-        try:
-            dt_pgto_atual = (
-                datetime.strptime(reg_nf["Data Pagamento"], "%d/%m/%Y").date()
-                if reg_nf["Data Pagamento"].strip()
-                else None
-            )
-        except ValueError:
-            dt_pgto_atual = None
-
-        status_opcoes = ["Em aberto", "Pago", "Cancelado"]
-        idx_status_atual = (
-            status_opcoes.index(reg_nf["Status Pagamento"])
-            if reg_nf["Status Pagamento"] in status_opcoes
-            else 0
-        )
+        id_nf_sel = opcoes_nf[nf_sel_label]
+        idx_nf = df_ed[df_ed["ID"] == id_nf_sel].index[0]
+        reg_nf = df_ed.loc[idx_nf]
 
         with st.form(f"form_editar_nf_{id_nf_sel}"):
             e1, e2, e3 = st.columns(3)
             with e1:
-                ed_numero_nf = st.text_input(
-                    "Número da Nota Fiscal *", value=reg_nf["Número NF"]
+                ed_num = st.text_input("Número NF:", value=reg_nf["Número NF"])
+                ed_ped = st.text_input(
+                    "Pedido de Compra:", value=reg_nf["Pedido de Compra"]
                 )
-                ed_pedido = st.text_input(
-                    "Número do Pedido de Compras", value=reg_nf["Pedido de Compra"]
+                status_opts = ["Em aberto", "Pago", "Cancelado"]
+                idx_st = (
+                    status_opts.index(reg_nf["Status Pagamento"])
+                    if reg_nf["Status Pagamento"] in status_opts
+                    else 0
                 )
                 ed_status = st.selectbox(
-                    "Status de Pagamento *",
-                    options=status_opcoes,
-                    index=idx_status_atual,
+                    "Status Pagamento:", options=status_opts, index=idx_st
                 )
-
             with e2:
-                ed_data_emissao = st.date_input(
-                    "Data de Emissão *", value=dt_emissao_atual, format="DD/MM/YYYY"
+                try:
+                    dt_em_obj = datetime.strptime(
+                        reg_nf["Data Emissão"], "%d/%m/%Y"
+                    ).date()
+                except ValueError:
+                    dt_em_obj = date.today()
+                ed_emissao = st.date_input(
+                    "Data Emissão:", value=dt_em_obj, format="DD/MM/YYYY"
                 )
-                ed_valor_bruto = st.number_input(
-                    "Valor Bruto (R$) *",
+                ed_bruto = st.number_input(
+                    "Valor Bruto (R$):",
                     min_value=0.0,
                     value=float(
-                        str(reg_nf["Valor Bruto (R$)"]).replace(",", ".") or 0.0
+                        str(reg_nf["Valor Bruto (R$)"] or "0").replace(",", ".")
                     ),
                     format="%.2f",
-                    step=100.0,
                 )
-                ed_valor_liquido = st.number_input(
-                    "Valor Líquido (R$) *",
+                ed_liquido = st.number_input(
+                    "Valor Líquido (R$):",
                     min_value=0.0,
                     value=float(
-                        str(reg_nf["Valor Líquido (R$)"]).replace(",", ".") or 0.0
+                        str(reg_nf["Valor Líquido (R$)"] or "0").replace(",", ".")
                     ),
                     format="%.2f",
-                    step=100.0,
                 )
-
             with e3:
-                ed_data_venc = st.date_input(
-                    "Data de Vencimento *",
-                    value=dt_venc_atual,
-                    format="DD/MM/YYYY",
+                try:
+                    dt_vc_obj = datetime.strptime(
+                        reg_nf["Data Vencimento"], "%d/%m/%Y"
+                    ).date()
+                except ValueError:
+                    dt_vc_obj = date.today()
+                ed_venc = st.date_input(
+                    "Data Vencimento:", value=dt_vc_obj, format="DD/MM/YYYY"
                 )
-                ed_data_pgto = st.date_input(
-                    "Data do Pagamento",
-                    value=dt_pgto_atual,
-                    format="DD/MM/YYYY",
+                try:
+                    dt_pg_obj = (
+                        datetime.strptime(
+                            reg_nf["Data Pagamento"], "%d/%m/%Y"
+                        ).date()
+                        if reg_nf["Data Pagamento"].strip()
+                        else None
+                    )
+                except ValueError:
+                    dt_pg_obj = None
+                ed_pgto = st.date_input(
+                    "Data Pagamento:", value=dt_pg_obj, format="DD/MM/YYYY"
                 )
-                ed_novo_pdf = st.file_uploader(
-                    "Substituir Anexo PDF (Opcional)", type=["pdf"]
+                ed_serv = st.text_input("Serviço:", value=reg_nf["Serviço"])
+
+            if st.form_submit_button("Salvar Alterações da Nota", type="primary"):
+                df_ed.loc[idx_nf, "Número NF"] = ed_num.strip()
+                df_ed.loc[idx_nf, "Pedido de Compra"] = ed_ped.strip()
+                df_ed.loc[idx_nf, "Status Pagamento"] = ed_status
+                df_ed.loc[idx_nf, "Data Emissão"] = ed_emissao.strftime("%d/%m/%Y")
+                df_ed.loc[idx_nf, "Data Vencimento"] = ed_venc.strftime("%d/%m/%Y")
+                df_ed.loc[idx_nf, "Data Pagamento"] = (
+                    ed_pgto.strftime("%d/%m/%Y") if ed_pgto else ""
                 )
+                df_ed.loc[idx_nf, "Valor Bruto (R$)"] = f"{ed_bruto:.2f}"
+                df_ed.loc[idx_nf, "Valor Líquido (R$)"] = f"{ed_liquido:.2f}"
+                df_ed.loc[idx_nf, "Serviço"] = ed_serv.strip()
 
-            ed_servico = st.text_input(
-                "Descrição do Serviço Prestado", value=reg_nf["Serviço"]
-            )
-
-            btn_atualizar_nf = st.form_submit_button(
-                "Salvar Alterações da Nota", type="primary"
-            )
-
-            if btn_atualizar_nf:
-                if not ed_numero_nf.strip():
-                    st.error("O Número da Nota Fiscal não pode ficar vazio.")
-                else:
-                    try:
-                        with st.spinner("Atualizando nota fiscal..."):
-                            link_pdf_final = reg_nf["Link PDF"]
-                            if ed_novo_pdf is not None:
-                                link_pdf_final = enviar_pdf_apps_script(
-                                    ed_novo_pdf, ed_numero_nf.strip()
-                                )
-
-                            ed_pgto_str = ""
-                            if ed_status == "Pago":
-                                dt_p = ed_data_pgto if ed_data_pgto else date.today()
-                                ed_pgto_str = dt_p.strftime("%d/%m/%Y")
-
-                            df_notas_ed.loc[idx_nf, "Número NF"] = ed_numero_nf.strip()
-                            df_notas_ed.loc[idx_nf, "Data Emissão"] = (
-                                ed_data_emissao.strftime("%d/%m/%Y")
-                            )
-                            df_notas_ed.loc[idx_nf, "Data Vencimento"] = (
-                                ed_data_venc.strftime("%d/%m/%Y")
-                            )
-                            df_notas_ed.loc[idx_nf, "Status Pagamento"] = ed_status
-                            df_notas_ed.loc[idx_nf, "Data Pagamento"] = ed_pgto_str
-                            df_notas_ed.loc[idx_nf, "Serviço"] = ed_servico.strip()
-                            df_notas_ed.loc[idx_nf, "Pedido de Compra"] = (
-                                ed_pedido.strip()
-                            )
-                            df_notas_ed.loc[idx_nf, "Valor Bruto (R$)"] = (
-                                f"{ed_valor_bruto:.2f}"
-                            )
-                            df_notas_ed.loc[idx_nf, "Valor Líquido (R$)"] = (
-                                f"{ed_valor_liquido:.2f}"
-                            )
-                            df_notas_ed.loc[idx_nf, "Link PDF"] = link_pdf_final
-
-                            salvar_notas_completas(df_notas_ed)
-                            st.success("Nota fiscal atualizada com sucesso!")
-                            st.rerun()
-                    except Exception as e:
-                        st.error(f"Erro ao atualizar nota: {e}")
+                salvar_notas_completas(df_ed)
+                st.success("Nota fiscal atualizada com sucesso!")
+                st.rerun()
 
         st.divider()
-        with st.expander("Excluir esta Nota Fiscal", expanded=False):
-            confirmar_exclusao_nf = st.checkbox(
-                f"Confirmo que desejo excluir permanentemente a Nota Fiscal {reg_nf['Número NF']}."
-            )
-            if st.button("Excluir Nota Fiscal"):
-                if confirmar_exclusao_nf:
-                    df_notas_ed = df_notas_ed[
-                        df_notas_ed["ID"] != id_nf_sel
-                    ].reset_index(drop=True)
-                    salvar_notas_completas(df_notas_ed)
-                    st.success("Nota fiscal excluída com sucesso!")
-                    st.rerun()
-                else:
-                    st.warning("Marque a caixa de confirmação antes de excluir.")
+        conf_del_nf = st.checkbox("Confirmo a exclusão permanente desta Nota Fiscal.")
+        if st.button("Excluir Nota Fiscal"):
+            if conf_del_nf:
+                df_ed = df_ed.drop(index=idx_nf).reset_index(drop=True)
+                salvar_notas_completas(df_ed)
+                st.success("Nota fiscal excluída com sucesso!")
+                st.rerun()
+            else:
+                st.warning("Marque a confirmação antes de excluir.")
