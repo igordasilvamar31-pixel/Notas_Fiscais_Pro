@@ -98,7 +98,6 @@ def buscar_dados_por_cep(cep_digitado):
         lat_encontrada, lon_encontrada = "", ""
         headers = {"User-Agent": "ControleNotasFiscaisApp/1.0"}
 
-        # 1ª tentativa: endereço completo com logradouro
         consultas = []
         if logradouro and cidade:
             consultas.append(f"{logradouro}, {cidade}, {uf}, Brasil")
