@@ -78,9 +78,8 @@ def buscar_dados_por_cep(cep_digitado):
         return None, "O CEP deve conter 8 dígitos."
 
     try:
-        resp_cep = requests.get(
-            f"https://viacep.com.br{cep_limpo}/json/", timeout=10
-        )
+        url_cep = "https://viacep.com.br" + "/ws/" + cep_limpo + "/json/"
+        resp_cep = requests.get(url_cep, timeout=10)
         dados_cep = resp_cep.json()
         if dados_cep.get("erro"):
             return None, "CEP não encontrado."
@@ -106,9 +105,10 @@ def buscar_dados_por_cep(cep_digitado):
         if cidade:
             consultas.append(f"{cidade}, {uf}, Brasil")
 
+        url_geo = "https://nominatim." + "openstreetmap.org" + "/search"
         for q in consultas:
             resp_geo = requests.get(
-                "https://openstreetmap.org",
+                url_geo,
                 params={"q": q, "format": "json", "limit": 1},
                 headers=headers,
                 timeout=10,
