@@ -72,61 +72,65 @@ def extrair_coordenadas_texto(texto_coord):
     return None, None
 
 def buscar_dados_por_cep(cep_digitado):
-    """Consulta endereço no ViaCEP e busca coordenadas aproximadas no Nominatim."""
+    """Consulta endereço (base Correios) e coordenadas GPS exatas via BrasilAPI v2 / AwesomeAPI."""
     cep_limpo = "".join(filter(str.isdigit, str(cep_digitado)))
     if len(cep_limpo) != 8:
         return None, "O CEP deve conter 8 dígitos."
 
+    endereco_formatado = ""
+    lat_encontrada = ""
+    lon_encontrada = ""
+
+    # 1. Consulta BrasilAPI CEP v2 (base oficial Correios + geolocalização)
     try:
-        url_cep = "https://viacep.com.br" + "/ws/" + cep_limpo + "/json/"
-        resp_cep = requests.get(url_cep, timeout=10)
-        dados_cep = resp_cep.json()
-        if dados_cep.get("erro"):
-            return None, "CEP não encontrado."
+        url_brasilapi = "https://brasilapi.com.br" + "/api/cep/v2/" + cep_limpo
+        resp_b = requests.get(url_brasilapi, timeout=10)
+        if resp_b.status_code == 200:
+            dados_b = resp_b.json()
+            rua = str(dados_b.get("street") or "").strip()
+            bairro = str(dados_b.get("neighborhood") or "").strip()
+            cidade = str(dados_b.get("city") or "").strip()
+            uf = str(dados_b.get("state") or "").strip()
 
-        logradouro = dados_cep.get("logradouro", "").strip()
-        bairro = dados_cep.get("bairro", "").strip()
-        cidade = dados_cep.get("localidade", "").strip()
-        uf = dados_cep.get("uf", "").strip()
+            partes = [p for p in [rua, bairro, f"{cidade}-{uf}" if cidade else ""] if p]
+            endereco_formatado = ", ".join(partes) + f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
 
-        partes_end = [p for p in [logradouro, bairro, f"{cidade}-{uf}" if cidade else ""] if p]
-        endereco_formatado = ", ".join(partes_end)
-        if cep_limpo:
-            endereco_formatado += f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
+            coords = (dados_b.get("location") or {}).get("coordinates") or {}
+            if coords.get("latitude") and coords.get("longitude"):
+                lat_encontrada = f"{float(coords['latitude']):.6f}"
+                lon_encontrada = f"{float(coords['longitude']):.6f}"
+    except Exception:
+        pass
 
-        lat_encontrada, lon_encontrada = "", ""
-        headers = {"User-Agent": "ControleNotasFiscaisApp/1.0"}
+    # 2. Fallback AwesomeAPI CEP (caso BrasilAPI não retorne coordenadas para esse CEP)
+    if not lat_encontrada or not lon_encontrada:
+        try:
+            url_awesome = "https://awesomeapi.com.br" + "/json/" + cep_limpo
+            resp_a = requests.get(url_awesome, timeout=10)
+            if resp_a.status_code == 200:
+                dados_a = resp_a.json()
+                if not endereco_formatado:
+                    rua = str(dados_a.get("address") or "").strip()
+                    bairro = str(dados_a.get("district") or "").strip()
+                    cidade = str(dados_a.get("city") or "").strip()
+                    uf = str(dados_a.get("state") or "").strip()
+                    partes = [p for p in [rua, bairro, f"{cidade}-{uf}" if cidade else ""] if p]
+                    endereco_formatado = ", ".join(partes) + f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
 
-        consultas = []
-        if logradouro and cidade:
-            consultas.append(f"{logradouro}, {cidade}, {uf}, Brasil")
-        if bairro and cidade:
-            consultas.append(f"{bairro}, {cidade}, {uf}, Brasil")
-        if cidade:
-            consultas.append(f"{cidade}, {uf}, Brasil")
+                if dados_a.get("lat") and dados_a.get("lng"):
+                    lat_encontrada = f"{float(dados_a['lat']):.6f}"
+                    lon_encontrada = f"{float(dados_a['lng']):.6f}"
+        except Exception:
+            pass
 
-        url_geo = "https://nominatim." + "openstreetmap.org" + "/search"
-        for q in consultas:
-            resp_geo = requests.get(
-                url_geo,
-                params={"q": q, "format": "json", "limit": 1},
-                headers=headers,
-                timeout=10,
-            )
-            res_geo = resp_geo.json()
-            if res_geo:
-                lat_encontrada = f"{float(res_geo[0]['lat']):.6f}"
-                lon_encontrada = f"{float(res_geo[0]['lon']):.6f}"
-                break
+    if not endereco_formatado:
+        return None, "CEP não encontrado."
 
-        return {
-            "endereco": endereco_formatado,
-            "lat": lat_encontrada,
-            "lon": lon_encontrada,
-        }, None
-
-    except Exception as e:
-        return None, f"Erro ao consultar CEP: {e}"
+    return {
+        "endereco": endereco_formatado,
+        "lat": lat_encontrada,
+        "lon": lon_encontrada,
+    }, None
 
 # ==========================================
 # CONTROLE DE ACESSO (MÚLTIPLOS USUÁRIOS)
@@ -324,9 +328,8 @@ def salvar_clientes_completos(df):
     aba_clientes.clear()
     dados_lista = [COLUNAS_CLIENTES] + df[COLUNAS_CLIENTES].values.tolist()
     aba_clientes.update(
-        values=dados_lista, range_name="A1", value_input_option="USER_ENTERED"
+        values=dados_lista, range_name="A1", value_input_option="RAW"
     )
-
 
 def enviar_pdf_apps_script(arquivo_uploaded, numero_nf):
     if arquivo_uploaded is None:
@@ -619,7 +622,7 @@ with aba_clientes:
                             str(int(novo_raio)),
                         ]
                         aba_cli_sheet.append_row(
-                            nova_linha_cli, value_input_option="USER_ENTERED"
+                            nova_linha_cli, value_input_option = "RAW"
                         )
                         st.success(
                             f"'{nome_limpo}' cadastrado com GPS ({lat_final}, {lon_final}) e raio de {int(novo_raio)} m!"
