@@ -71,6 +71,63 @@ def extrair_coordenadas_texto(texto_coord):
         return padrao_par.group(1), padrao_par.group(2)
     return None, None
 
+def buscar_dados_por_cep(cep_digitado):
+    """Consulta endereço no ViaCEP e busca coordenadas aproximadas no Nominatim."""
+    cep_limpo = "".join(filter(str.isdigit, str(cep_digitado)))
+    if len(cep_limpo) != 8:
+        return None, "O CEP deve conter 8 dígitos."
+
+    try:
+        resp_cep = requests.get(
+            f"https://viacep.com.br{cep_limpo}/json/", timeout=10
+        )
+        dados_cep = resp_cep.json()
+        if dados_cep.get("erro"):
+            return None, "CEP não encontrado."
+
+        logradouro = dados_cep.get("logradouro", "").strip()
+        bairro = dados_cep.get("bairro", "").strip()
+        cidade = dados_cep.get("localidade", "").strip()
+        uf = dados_cep.get("uf", "").strip()
+
+        partes_end = [p for p in [logradouro, bairro, f"{cidade}-{uf}" if cidade else ""] if p]
+        endereco_formatado = ", ".join(partes_end)
+        if cep_limpo:
+            endereco_formatado += f" - CEP {cep_limpo[:5]}-{cep_limpo[5:]}"
+
+        lat_encontrada, lon_encontrada = "", ""
+        headers = {"User-Agent": "ControleNotasFiscaisApp/1.0"}
+
+        # 1ª tentativa: endereço completo com logradouro
+        consultas = []
+        if logradouro and cidade:
+            consultas.append(f"{logradouro}, {cidade}, {uf}, Brasil")
+        if bairro and cidade:
+            consultas.append(f"{bairro}, {cidade}, {uf}, Brasil")
+        if cidade:
+            consultas.append(f"{cidade}, {uf}, Brasil")
+
+        for q in consultas:
+            resp_geo = requests.get(
+                "https://openstreetmap.org",
+                params={"q": q, "format": "json", "limit": 1},
+                headers=headers,
+                timeout=10,
+            )
+            res_geo = resp_geo.json()
+            if res_geo:
+                lat_encontrada = f"{float(res_geo[0]['lat']):.6f}"
+                lon_encontrada = f"{float(res_geo[0]['lon']):.6f}"
+                break
+
+        return {
+            "endereco": endereco_formatado,
+            "lat": lat_encontrada,
+            "lon": lon_encontrada,
+        }, None
+
+    except Exception as e:
+        return None, f"Erro ao consultar CEP: {e}"
 
 # ==========================================
 # CONTROLE DE ACESSO (MÚLTIPLOS USUÁRIOS)
@@ -412,6 +469,37 @@ with aba_clientes:
         placeholder_doc = "00.000.000/0001-00"
         tipo_salvar = "Pessoa Jurídica"
 
+    for chave_st in ["cad_cep_endereco", "cad_cep_lat", "cad_cep_lon"]:
+        if chave_st not in st.session_state:
+            st.session_state[chave_st] = ""
+
+    st.markdown("**Busca Rápida por CEP (Preenche Endereço e Coordenadas)**")
+    c_cep1, c_cep2, c_cep3 = st.columns([2, 1, 2])
+    with c_cep1:
+        cep_busca_novo = st.text_input(
+            "CEP (Opcional)",
+            placeholder="Ex: 69077-000",
+            key="input_cep_novo_cli",
+        )
+    with c_cep2:
+        st.write("")
+        st.write("")
+        btn_buscar_cep_novo = st.button("Buscar CEP", key="btn_cep_novo_cli")
+    with c_cep3:
+        st.write("")
+        if btn_buscar_cep_novo:
+            res_cep, erro_cep = buscar_dados_por_cep(cep_busca_novo)
+            if erro_cep:
+                st.error(erro_cep)
+            else:
+                st.session_state["cad_cep_endereco"] = res_cep["endereco"]
+                st.session_state["cad_cep_lat"] = res_cep["lat"]
+                st.session_state["cad_cep_lon"] = res_cep["lon"]
+                if res_cep["lat"]:
+                    st.success("Endereço e coordenadas preenchidos!")
+                else:
+                    st.warning("Endereço encontrado, mas ajuste o GPS manualmente se necessário.")
+
     with st.form("form_cadastro_cliente", clear_on_submit=True):
         col_c1, col_c2 = st.columns(2)
         with col_c1:
@@ -421,18 +509,19 @@ with aba_clientes:
             )
             novo_contato_cliente = st.text_input(
                 "Contato / E-mail / Endereço (Opcional)",
+                value = st.session_state["cad_cep_endereco"],
                 placeholder="Ex: Av. Torquato Tapajós, Manaus-AM",
             )
         with col_c2:
             novo_doc_cliente = st.text_input(
-                label_doc, placeholder=placeholder_doc
+                label_doc, placeholder = placeholder_doc
             )
             novo_raio = st.number_input(
                 "Raio Permitido para Ponto GPS (metros) *",
-                min_value=50,
-                max_value=2000,
-                value=250,
-                step=50,
+                min_value = 50,
+                max_value = 2000,
+                value = 250,
+                step = 50,
             )
 
         st.markdown("**Localização GPS do Cliente / Local (Obrigatória para Controle de Ponto)**")
@@ -444,11 +533,15 @@ with aba_clientes:
             )
         with cg2:
             nova_lat = st.text_input(
-                "Latitude *", placeholder="Ex: -3.035412"
+                "Latitude *",
+                value = st.session_state["cad_cep_lat"],
+                placeholder="Ex: -3.035412"
             )
         with cg3:
             nova_lon = st.text_input(
-                "Longitude *", placeholder="Ex: -60.018945"
+                "Longitude *",
+                value = st.session_state["cad_cep_lon"],
+                placeholder = "Ex: -60.018945"
             )
 
         btn_salvar_cliente = st.form_submit_button(
@@ -532,6 +625,10 @@ with aba_clientes:
                         st.success(
                             f"'{nome_limpo}' cadastrado com GPS ({lat_final}, {lon_final}) e raio de {int(novo_raio)} m!"
                         )
+                        st.session_state["cad_cep_endereco"] = ""
+                        st.session_state["cad_cep_lat"] = ""
+                        st.session_state["cad_cep_lon"] = ""
+                        st.rerun()
                         st.rerun()
                     except Exception as e:
                         st.error(f"Erro ao cadastrar cliente: {e}")
