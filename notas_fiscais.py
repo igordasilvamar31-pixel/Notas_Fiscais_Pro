@@ -727,6 +727,46 @@ with aba_clientes:
             except ValueError:
                 raio_atual_int = 250
 
+chave_ed_end = f"ed_cep_end_{id_cli_edit}"
+            chave_ed_lat = f"ed_cep_lat_{id_cli_edit}"
+            chave_ed_lon = f"ed_cep_lon_{id_cli_edit}"
+
+            if chave_ed_end not in st.session_state:
+                st.session_state[chave_ed_end] = reg_cli["Contato / Observação"]
+            if chave_ed_lat not in st.session_state:
+                st.session_state[chave_ed_lat] = str(reg_cli.get("Latitude", ""))
+            if chave_ed_lon not in st.session_state:
+                st.session_state[chave_ed_lon] = str(reg_cli.get("Longitude", ""))
+
+            st.markdown("**Atualizar Endereço e Coordenadas por CEP**")
+            ec_cep1, ec_cep2, ec_cep3 = st.columns([2, 1, 2])
+            with ec_cep1:
+                cep_busca_ed = st.text_input(
+                    "CEP (Opcional)",
+                    placeholder="Ex: 69077-000",
+                    key=f"input_cep_ed_{id_cli_edit}",
+                )
+            with ec_cep2:
+                st.write("")
+                st.write("")
+                btn_buscar_cep_ed = st.button(
+                    "Buscar CEP", key=f"btn_cep_ed_{id_cli_edit}"
+                )
+            with ec_cep3:
+                st.write("")
+                if btn_buscar_cep_ed:
+                    res_cep_ed, erro_cep_ed = buscar_dados_por_cep(cep_busca_ed)
+                    if erro_cep_ed:
+                        st.error(erro_cep_ed)
+                    else:
+                        st.session_state[chave_ed_end] = res_cep_ed["endereco"]
+                        st.session_state[chave_ed_lat] = res_cep_ed["lat"]
+                        st.session_state[chave_ed_lon] = res_cep_ed["lon"]
+                        if res_cep_ed["lat"]:
+                            st.success("Endereço e coordenadas atualizados!")
+                        else:
+                            st.warning("Endereço encontrado. Ajuste o GPS manualmente.")
+
             with st.form(f"form_editar_cliente_{id_cli_edit}"):
                 ec1, ec2 = st.columns(2)
                 with ec1:
@@ -735,7 +775,7 @@ with aba_clientes:
                     )
                     edit_cli_contato = st.text_input(
                         "Contato / E-mail / Endereço",
-                        value=reg_cli["Contato / Observação"],
+                        value = st.session_state[chave_ed_end],
                     )
                 with ec2:
                     edit_cli_doc = st.text_input(
@@ -757,11 +797,11 @@ with aba_clientes:
                     )
                 with eg2:
                     edit_cli_lat = st.text_input(
-                        "Latitude *", value=str(reg_cli.get("Latitude", ""))
+                        "Latitude *", value=st.session_state[chave_ed_lat]
                     )
                 with eg3:
                     edit_cli_lon = st.text_input(
-                        "Longitude *", value=str(reg_cli.get("Longitude", ""))
+                        "Longitude *", value=st.session_state[chave_ed_lon]
                     )
 
                 atualizar_notas_cli = st.checkbox(
@@ -866,6 +906,10 @@ with aba_clientes:
                                             salvar_notas_completas(df_notas_sync)
 
                                 st.success("Dados e coordenadas atualizados com sucesso!")
+                                del st.session_state[chave_ed_end]
+                                del st.session_state[chave_ed_lat]
+                                del st.session_state[chave_ed_lon]
+                                st.rerun()
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Erro ao atualizar cliente: {e}")
